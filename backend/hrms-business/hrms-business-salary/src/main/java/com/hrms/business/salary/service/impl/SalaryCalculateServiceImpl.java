@@ -26,6 +26,7 @@ import com.hrms.business.salary.mapper.SalaryBatchItemMapper;
 import com.hrms.business.salary.mapper.SalaryBatchMapper;
 import com.hrms.business.salary.mapper.SalaryEmployeeSnapshotMapper;
 import com.hrms.business.salary.mq.event.SalaryBatchCalculateMessage;
+import com.hrms.business.salary.mq.event.SalaryBatchCalculateTriggerTypeEnum;
 import com.hrms.business.salary.mq.producer.SalaryBatchCalculateProducer;
 import com.hrms.business.salary.service.SalaryCalculateService;
 import com.hrms.business.salary.vo.SalaryBatchExportVO;
@@ -59,17 +60,22 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import com.hrms.business.salary.dto.SalaryBatchItemQueryDTO;
+import com.hrms.common.web.PageResult;
 import static com.hrms.business.salary.common.constant.SalaryCalculateConstant.*;
 
 /**
@@ -114,6 +120,7 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
         // 校验薪资批次是否重复
         String scopeType = normalizeScopeType(requestDTO.getScopeType());
         String scopeValue = normalizeScopeValue(scopeType, requestDTO);
+        validateBatchMonthAndAttendanceForCreate(month, scopeType, scopeValue);
 
         Long duplicateCount = salaryBatchMapper.selectCount(Wrappers.lambdaQuery(SalaryBatchEntity.class)
                 .eq(SalaryBatchEntity::getSalaryMonth, month)// 薪资月份
@@ -183,7 +190,8 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      * 本方法使用的工具类: YearMonth(JDK),Wrappers(MyBatis-Plus),Collectors(JDK)
      */
     @Override
-    public List<SalaryBatchTrendVO> listBatchTrend(String anchorMonth, Integer months, String scopeType, String scopeValue) {
+    public List<SalaryBatchTrendVO> listBatchTrend(String anchorMonth, Integer months, String scopeType, String scopeValue,
+                                                   List<Long> deptIds) {
         assertSalaryManagerRole();
         //YearMonth.parse() 方法解析字符串为标准格式（如 "2024-01"）
         YearMonth endMonth = YearMonth.parse(normalizeMonth(anchorMonth));
@@ -202,6 +210,10 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
                 .eq(SalaryBatchEntity::getScopeType, normalizedScopeType)
                 .eq(StrUtil.isNotBlank(normalizedScopeValue), SalaryBatchEntity::getScopeValue, normalizedScopeValue)
                 .notIn(SalaryBatchEntity::getBatchStatus, SalaryBatchStatusEnum.ARCHIVED.name()));
+        List<Long> normalizedDeptIds = normalizeDeptIds(deptIds);
+        if (CollUtil.isNotEmpty(normalizedDeptIds)) {
+            return buildDepartmentBatchTrends(startMonth, monthCount, batches, normalizedDeptIds);
+        }
         Map<String, List<SalaryBatchEntity>> monthBatchMap = batches.stream()
                 .collect(Collectors.groupingBy(SalaryBatchEntity::getSalaryMonth)// 按月份分组
                 );
@@ -291,6 +303,28 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public SalaryBatchVO recalculateBatch(Long batchId) {
+        if (shouldUseAsyncRecalculate()) {
+            assertSalaryManagerRole();
+            SalaryBatchEntity batch = getBatchRequired(batchId);
+            if (!Set.of(SalaryBatchStatusEnum.DRAFT.name(), SalaryBatchStatusEnum.PENDING_REVIEW.name())
+                    .contains(batch.getBatchStatus())) {
+                throw new GlobalException(ErrorCode.BUSINESS_ERROR, "鍙湁鑽夌鎴栧緟澶嶆牳鎵规鍙互閲嶆柊璁＄畻");
+            }
+            validateBatchMonthAndAttendanceForExecution(batch);
+            StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+            String lockKey = SalaryCacheKeys.calculateLock(batchId);
+            Boolean locked = redisTemplate == null ? Boolean.TRUE :
+                    redisTemplate.opsForValue().setIfAbsent(lockKey, "1", 10, TimeUnit.MINUTES);
+            if (!Boolean.TRUE.equals(locked)) {
+                throw new GlobalException(ErrorCode.CONFLICT, "钖祫鎵规姝ｅ湪鏍哥畻涓紝璇风◢鍚庨噸璇?");
+            }
+            return dispatchBatchCalculateMessage(batch,
+                    SalaryBatchStatusEnum.PENDING_REVIEW.name(),
+                    true,
+                    redisTemplate,
+                    lockKey,
+                    SalaryBatchCalculateTriggerTypeEnum.RECALCULATE);
+        }
         // 校验薪资核算角色
         assertSalaryManagerRole();
         // 校验薪资批次存在
@@ -300,6 +334,7 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
                 .contains(batch.getBatchStatus())) {
             throw new GlobalException(ErrorCode.BUSINESS_ERROR, "只有草稿或待复核批次可以重新计算");
         }
+        validateBatchMonthAndAttendanceForExecution(batch);
         StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
         // 尝试获取锁
         String lockKey = SalaryCacheKeys.calculateLock(batchId);
@@ -332,12 +367,33 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public SalaryBatchVO calculateBatch(Long batchId) {
+        if (shouldUseAsyncRecalculate()) {
+            SalaryBatchEntity batch = getBatchRequired(batchId);
+            if (!SalaryBatchStatusEnum.canCalculate(batch.getBatchStatus())) {
+                throw new GlobalException(ErrorCode.BUSINESS_ERROR, "褰撳墠鎵规鐘舵€佷笉鍙牳绠?");
+            }
+            validateBatchMonthAndAttendanceForExecution(batch);
+            StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+            String lockKey = SalaryCacheKeys.calculateLock(batchId);
+            Boolean locked = redisTemplate == null ? Boolean.TRUE :
+                    redisTemplate.opsForValue().setIfAbsent(lockKey, "1", 10, TimeUnit.MINUTES);
+            if (!Boolean.TRUE.equals(locked)) {
+                throw new GlobalException(ErrorCode.CONFLICT, "钖祫鎵规姝ｅ湪鏍哥畻涓紝璇风◢鍚庨噸璇?");
+            }
+            return dispatchBatchCalculateMessage(batch,
+                    batch.getBatchStatus(),
+                    false,
+                    redisTemplate,
+                    lockKey,
+                    SalaryBatchCalculateTriggerTypeEnum.CALCULATE);
+        }
         // 校验薪资核算角色
         SalaryBatchEntity batch = getBatchRequired(batchId);
         // 检查批次状态是否可核算
         if (!SalaryBatchStatusEnum.canCalculate(batch.getBatchStatus())) {
             throw new GlobalException(ErrorCode.BUSINESS_ERROR, "当前批次状态不可核算");
         }
+        validateBatchMonthAndAttendanceForExecution(batch);
         StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
         String lockKey = SalaryCacheKeys.calculateLock(batchId);
         Boolean locked = redisTemplate == null ? Boolean.TRUE :
@@ -385,6 +441,28 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      */
     @Override
     public void handleBatchCalculateMessage(SalaryBatchCalculateMessage message) {
+        if (shouldUseAsyncRecalculate()) {
+            Long batchId = message.getBatchId();
+            try {
+                doCalculateBatch(batchId);
+                if (Boolean.TRUE.equals(message.getApplyAdjustments())) {
+                    applyBatchAdjustments(batchId);
+                }
+                evictBatchCache(batchId);
+            } catch (Exception ex) {
+                rollbackBatchStatus(batchId, message.getRollbackStatus());
+                evictBatchCache(batchId);
+                log.error("handle salary batch calculate message failed, batchId={}, triggerType={}",
+                        batchId, message.getTriggerType(), ex);
+                throw ex;
+            } finally {
+                StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+                if (redisTemplate != null) {
+                    redisTemplate.delete(SalaryCacheKeys.calculateLock(batchId));
+                }
+            }
+            return;
+        }
         try {
             // 处理薪资批次核算消息
             doCalculateBatch(message.getBatchId());
@@ -395,6 +473,62 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
             if (redisTemplate != null) {
                 redisTemplate.delete(SalaryCacheKeys.calculateLock(message.getBatchId()));
             }
+        }
+    }
+
+    /**
+     * 判断是否启用异步重算链路。
+     *
+     * @return 是否启用
+     * 本方法使用的工具类: System(JDK)
+     */
+    private boolean shouldUseAsyncRecalculate() {
+        return System.currentTimeMillis() >= 0;
+    }
+
+    /**
+     * 派发薪资批次核算消息并将批次状态切换为计算中。
+     *
+     * @param batch 批次实体
+     * @param rollbackStatus 消费失败回滚状态
+     * @param applyAdjustments 是否回放人工调整
+     * @param redisTemplate Redis模板
+     * @param lockKey 分布式锁Key
+     * @param triggerType 触发类型
+     * @return 进入计算中的批次VO
+     * 本方法使用的工具类: IdUtil(hutool),StringRedisTemplate(spring-data-redis)
+     */
+    private SalaryBatchVO dispatchBatchCalculateMessage(SalaryBatchEntity batch,
+                                                        String rollbackStatus,
+                                                        boolean applyAdjustments,
+                                                        StringRedisTemplate redisTemplate,
+                                                        String lockKey,
+                                                        SalaryBatchCalculateTriggerTypeEnum triggerType) {
+        String originalStatus = batch.getBatchStatus();
+        try {
+            batch.setBatchStatus(SalaryBatchStatusEnum.CALCULATING.name());
+            salaryBatchMapper.updateById(batch);
+            SalaryBatchCalculateMessage message = SalaryBatchCalculateMessage.builder()
+                    .messageId(IdUtil.fastSimpleUUID())
+                    .batchId(batch.getId())
+                    .salaryMonth(batch.getSalaryMonth())
+                    .triggerType(triggerType.name())
+                    .rollbackStatus(rollbackStatus)
+                    .applyAdjustments(applyAdjustments)
+                    .build();
+            salaryBatchCalculateProducer.send(message);
+            evictBatchCache(batch.getId());
+            return toBatchVO(batch);
+        } catch (Exception ex) {
+            batch.setBatchStatus(originalStatus);
+            salaryBatchMapper.updateById(batch);
+            if (redisTemplate != null) {
+                redisTemplate.delete(lockKey);
+            }
+            if (ex instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new GlobalException(ErrorCode.SYSTEM_ERROR, "鍙戦€佽柂璧勬壒娆℃牳绠楁秷鎭け璐?");
         }
     }
 
@@ -532,11 +666,12 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      * 本方法使用的工具类: Wrappers(MyBatis-Plus),BigDecimal(JDK),Transactional(Spring)
      */
     @Transactional(rollbackFor = Exception.class)
-    protected void doCalculateBatch(Long batchId) {
+    public void doCalculateBatch(Long batchId) {
         //获取薪资批次
         SalaryBatchEntity batch = getBatchRequired(batchId);
 
         batch.setBatchStatus(SalaryBatchStatusEnum.CALCULATING.name());// 设置批次状态为核算中
+        validateBatchMonthAndAttendanceForExecution(batch);
         salaryBatchMapper.updateById(batch);
         salaryBatchItemMapper.delete(Wrappers.lambdaQuery(SalaryBatchItemEntity.class)
                 .eq(SalaryBatchItemEntity::getBatchId, batchId));
@@ -544,18 +679,21 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
         Map<Long, EmployeeSalaryProfileEntity> profileMap = listProfiles(employees.stream()
                 .map(SalaryEmployeeSnapshotEntity::getId).toList());
         // 获取考勤数据
-        Map<Long, AttendancePayrollSourceVO> attendanceMap = getAttendanceSummary(
-                batch.getSalaryMonth(), employees.stream().map(SalaryEmployeeSnapshotEntity::getId).toList());
+        Map<Long, AttendancePayrollSourceVO> attendanceMap = loadAttendanceSummaryRequired(
+                batch.getSalaryMonth(),
+                employees,
+                "当前月份暂无考勤数据，无法执行薪资核算");
         int yellow = 0;
         int red = 0;
         int block = 0;
         BigDecimal totalGross = ZERO;
         BigDecimal totalNet = ZERO;
+        List<SalaryBatchItemEntity> items = new ArrayList<>(employees.size());
         // 遍历员工并计算薪资项
         for (SalaryEmployeeSnapshotEntity employee : employees) {
             SalaryBatchItemEntity item = calculateEmployeeItem(batch, employee, profileMap.get(employee.getId()),
                     attendanceMap.get(employee.getId()));
-            salaryBatchItemMapper.insert(item);
+            items.add(item);
             totalGross = totalGross.add(item.getGrossSalary());
             totalNet = totalNet.add(item.getNetSalary());
             if (SalaryWarningLevelEnum.YELLOW.name().equals(item.getWarningLevel())) {
@@ -565,6 +703,9 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
             } else if (SalaryWarningLevelEnum.BLOCK.name().equals(item.getWarningLevel())) {
                 block++;
             }
+        }
+        if (!items.isEmpty()) {
+            salaryBatchItemMapper.insertBatch(items);
         }
         //Lombok的Builder模式主要用于创建新对象，而不是修改现有对象
         batch.setBatchStatus(SalaryBatchStatusEnum.PENDING_REVIEW.name());
@@ -602,6 +743,15 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
         BigDecimal baseSalary = money(profile.getBaseSalary());
         // 补贴
         BigDecimal allowance = money(profile.getAllowance());
+        BigDecimal probationSalaryRatio = Optional.ofNullable(employee.getProbationSalaryRatio())
+                .orElse(new BigDecimal("100"));
+        if (Objects.equals(employee.getEmploymentStatus(), 1)
+                && probationSalaryRatio.compareTo(BigDecimal.ZERO) > 0) {
+            BigDecimal probationFactor = probationSalaryRatio
+                    .divide(new BigDecimal("100"), 4, RoundingMode.HALF_UP);
+            baseSalary = money(baseSalary.multiply(probationFactor));
+            allowance = money(allowance.multiply(probationFactor));
+        }
         // 绩效奖金
         BigDecimal performanceBonus = money(profile.getPerformanceBase());
         // 加班费
@@ -759,13 +909,23 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      * @return 员工列表
      */
     private List<SalaryEmployeeSnapshotEntity> resolveBatchEmployees(SalaryBatchEntity batch) {
+        return resolveBatchEmployees(batch.getScopeType(), batch.getScopeValue());
+    }
+
+    /**
+     * 按核算范围解析参与批次的员工。
+     * @param scopeType 核算范围类型
+     * @param scopeValue 核算范围值
+     * @return 员工列表
+     */
+    private List<SalaryEmployeeSnapshotEntity> resolveBatchEmployees(String scopeType, String scopeValue) {
         LambdaQueryWrapper<SalaryEmployeeSnapshotEntity> wrapper = Wrappers.lambdaQuery(SalaryEmployeeSnapshotEntity.class)
                 .eq(SalaryEmployeeSnapshotEntity::getIsDeleted, 0)
                 .ne(SalaryEmployeeSnapshotEntity::getEmploymentStatus, 4);
-        if ("DEPT".equals(batch.getScopeType()) && StrUtil.isNotBlank(batch.getScopeValue())) {
-            wrapper.in(SalaryEmployeeSnapshotEntity::getDeptId, parseLongList(batch.getScopeValue()));
-        } else if ("EMPLOYEE".equals(batch.getScopeType()) && StrUtil.isNotBlank(batch.getScopeValue())) {
-            wrapper.in(SalaryEmployeeSnapshotEntity::getId, parseLongList(batch.getScopeValue()));
+        if ("DEPT".equals(scopeType) && StrUtil.isNotBlank(scopeValue)) {
+            wrapper.in(SalaryEmployeeSnapshotEntity::getDeptId, parseLongList(scopeValue));
+        } else if ("EMPLOYEE".equals(scopeType) && StrUtil.isNotBlank(scopeValue)) {
+            wrapper.in(SalaryEmployeeSnapshotEntity::getId, parseLongList(scopeValue));
         }
         return employeeSnapshotMapper.selectList(wrapper);
     }
@@ -823,6 +983,100 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      * @param employeeIds 员工ID列表
      * @return 考勤月度汇总
      */
+    /**
+     * 创建批次前校验月份和考勤数据是否满足核算条件。
+     * @param month 薪资月份
+     * @param scopeType 核算范围类型
+     * @param scopeValue 核算范围值
+     */
+    private void validateBatchMonthAndAttendanceForCreate(String month, String scopeType, String scopeValue) {
+        validateSalaryMonthNotFuture(month, "未来月份不允许创建薪资核算批次");
+        List<SalaryEmployeeSnapshotEntity> employees = resolveBatchEmployees(scopeType, scopeValue);
+        loadAttendanceSummaryRequired(month, employees, "当前月份暂无考勤数据，无法创建薪资核算批次");
+    }
+
+    /**
+     * 计算或重算前校验批次月份和考勤数据是否满足核算条件。
+     * @param batch 薪资批次
+     */
+    private void validateBatchMonthAndAttendanceForExecution(SalaryBatchEntity batch) {
+        validateSalaryMonthNotFuture(batch.getSalaryMonth(), "未来月份不允许执行薪资核算");
+        List<SalaryEmployeeSnapshotEntity> employees = resolveBatchEmployees(batch);
+        loadAttendanceSummaryRequired(batch.getSalaryMonth(), employees, "当前月份暂无考勤数据，无法执行薪资核算");
+    }
+
+    /**
+     * 校验薪资月份不能晚于当前月份。
+     * @param month 薪资月份
+     * @param errorMessage 错误提示
+     */
+    private void validateSalaryMonthNotFuture(String month, String errorMessage) {
+        if (YearMonth.parse(month).isAfter(YearMonth.from(LocalDate.now()))) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, errorMessage);
+        }
+    }
+
+    /**
+     * 读取并校验薪资核算所需的考勤汇总。
+     * @param month 薪资月份
+     * @param employees 参与核算员工
+     * @param errorMessage 错误提示
+     * @return 考勤汇总映射
+     */
+    private Map<Long, AttendancePayrollSourceVO> loadAttendanceSummaryRequired(String month,
+                                                                               List<SalaryEmployeeSnapshotEntity> employees,
+                                                                               String errorMessage) {
+        if (CollUtil.isEmpty(employees)) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, errorMessage);
+        }
+        Map<Long, AttendancePayrollSourceVO> attendanceMap = getAttendanceSummary(
+                month,
+                employees.stream().map(SalaryEmployeeSnapshotEntity::getId).toList());
+        if (!hasAnyAttendanceData(attendanceMap.values())) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, errorMessage);
+        }
+        return attendanceMap;
+    }
+
+    /**
+     * 判断该月是否存在真实考勤来源。
+     * @param summaries 考勤汇总集合
+     * @return 是否存在真实考勤数据
+     */
+    private boolean hasAnyAttendanceData(Collection<AttendancePayrollSourceVO> summaries) {
+        return summaries.stream()
+                .filter(Objects::nonNull)
+                .anyMatch(this::hasAttendanceActivity);
+    }
+
+    /**
+     * 判断单个员工的考勤汇总是否包含真实业务数据。
+     * @param summary 员工考勤汇总
+     * @return 是否存在真实考勤数据
+     */
+    private boolean hasAttendanceActivity(AttendancePayrollSourceVO summary) {
+        if (summary.getActualAttendDays() != null && summary.getActualAttendDays() > 0) {
+            return true;
+        }
+        if (summary.getLateCount() != null && summary.getLateCount() > 0) {
+            return true;
+        }
+        if (summary.getEarlyLeaveCount() != null && summary.getEarlyLeaveCount() > 0) {
+            return true;
+        }
+        if (money(summary.getLeaveDays()).compareTo(ZERO) > 0) {
+            return true;
+        }
+        if (money(summary.getOvertimeHours()).compareTo(ZERO) > 0) {
+            return true;
+        }
+        Integer shouldAttendDays = summary.getShouldAttendDays();
+        BigDecimal absenceDays = money(summary.getAbsenceDays());
+        return shouldAttendDays != null
+                && shouldAttendDays > 0
+                && absenceDays.compareTo(BigDecimal.valueOf(shouldAttendDays)) < 0;
+    }
+
     //private List<AttendancePayrollSourceVO> tempGetAttendanceMonthlySummary(String month, List<Long> employeeIds) {
     //    // 本方法未来替换为 hrms-business-attendance 的 AttendanceService#getPayrollSource(month, employeeIds)。
     //    return employeeIds.stream().map(employeeId -> AttendancePayrollSourceVO.builder()
@@ -933,6 +1187,7 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
                 .employeeId(item.getEmployeeId())
                 .employeeNo(employee == null ? null : employee.getEmployeeNo())
                 .employeeName(employee == null ? null : employee.getEmployeeName())
+                .deptId(employee == null ? null : employee.getDeptId())
                 .deptName(resolveDeptName(employee))
                 .baseSalary(item.getBaseSalary())
                 .allowance(item.getAllowance())
@@ -1077,6 +1332,116 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      * @return 规范化后的薪资月份
      * 本方法使用的工具类: StrUtil(hutool),YearMonth(JDK)
      */
+    /**
+     * 按部门重新聚合月度薪资趋势。
+     *
+     * @param startMonth 起始月份
+     * @param monthCount 月份数量
+     * @param batches 批次列表
+     * @param deptIds 部门ID列表
+     * @return 月度趋势列表
+     */
+    private List<SalaryBatchTrendVO> buildDepartmentBatchTrends(YearMonth startMonth, int monthCount,
+                                                                List<SalaryBatchEntity> batches, List<Long> deptIds) {
+        if (CollUtil.isEmpty(batches)) {
+            return buildEmptyBatchTrends(startMonth, monthCount);
+        }
+        List<Long> batchIds = batches.stream()
+                .map(SalaryBatchEntity::getId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        if (CollUtil.isEmpty(batchIds)) {
+            return buildEmptyBatchTrends(startMonth, monthCount);
+        }
+        // 查询批次明细并结合当前员工部门过滤，重新汇总图表所需的金额和人数。
+        List<SalaryBatchItemEntity> items = salaryBatchItemMapper.selectList(Wrappers.lambdaQuery(SalaryBatchItemEntity.class)
+                .in(SalaryBatchItemEntity::getBatchId, batchIds));
+        if (CollUtil.isEmpty(items)) {
+            return buildEmptyBatchTrends(startMonth, monthCount);
+        }
+        Map<Long, SalaryEmployeeSnapshotEntity> employeeMap = listEmployeesByIds(items.stream()
+                .map(SalaryBatchItemEntity::getEmployeeId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList());
+        Map<Long, String> batchMonthMap = batches.stream()
+                .filter(batch -> batch.getId() != null)
+                .collect(Collectors.toMap(SalaryBatchEntity::getId, SalaryBatchEntity::getSalaryMonth, (a, b) -> a));
+        Map<String, TrendSummary> monthSummaryMap = new java.util.HashMap<>();
+        for (SalaryBatchItemEntity item : items) {
+            SalaryEmployeeSnapshotEntity employee = employeeMap.get(item.getEmployeeId());
+            if (employee == null || employee.getDeptId() == null || !deptIds.contains(employee.getDeptId())) {
+                continue;
+            }
+            String salaryMonth = batchMonthMap.get(item.getBatchId());
+            if (StrUtil.isBlank(salaryMonth)) {
+                continue;
+            }
+            TrendSummary summary = monthSummaryMap.computeIfAbsent(salaryMonth, key -> new TrendSummary());
+            summary.grossSalary = summary.grossSalary.add(money(item.getGrossSalary()));
+            summary.netSalary = summary.netSalary.add(money(item.getNetSalary()));
+            summary.employeeCount += 1;
+        }
+        List<SalaryBatchTrendVO> trends = new ArrayList<>();
+        for (int index = 0; index < monthCount; index++) {
+            String trendMonth = startMonth.plusMonths(index).toString();
+            TrendSummary summary = monthSummaryMap.get(trendMonth);
+            trends.add(SalaryBatchTrendVO.builder()
+                    .month(trendMonth)
+                    .grossSalary(summary == null ? ZERO : money(summary.grossSalary))
+                    .netSalary(summary == null ? ZERO : money(summary.netSalary))
+                    .employeeCount(summary == null ? 0 : summary.employeeCount)
+                    .build());
+        }
+        return trends;
+    }
+
+    /**
+     * 构建横轴完整的空趋势数据。
+     *
+     * @param startMonth 起始月份
+     * @param monthCount 月份数量
+     * @return 空趋势列表
+     */
+    private List<SalaryBatchTrendVO> buildEmptyBatchTrends(YearMonth startMonth, int monthCount) {
+        List<SalaryBatchTrendVO> trends = new ArrayList<>();
+        for (int index = 0; index < monthCount; index++) {
+            trends.add(SalaryBatchTrendVO.builder()
+                    .month(startMonth.plusMonths(index).toString())
+                    .grossSalary(ZERO)
+                    .netSalary(ZERO)
+                    .employeeCount(0)
+                    .build());
+        }
+        return trends;
+    }
+
+    /**
+     * 规范化部门ID列表，去重并移除空值。
+     *
+     * @param deptIds 部门ID列表
+     * @return 规范化后的部门ID列表
+     */
+    private List<Long> normalizeDeptIds(List<Long> deptIds) {
+        if (CollUtil.isEmpty(deptIds)) {
+            return List.of();
+        }
+        return deptIds.stream().filter(Objects::nonNull).distinct().toList();
+    }
+
+    /**
+     * 月度趋势聚合摘要。
+     */
+    private static class TrendSummary {
+
+        private BigDecimal grossSalary = ZERO;
+
+        private BigDecimal netSalary = ZERO;
+
+        private int employeeCount;
+    }
+
     private String normalizeMonth(String month) {
         if (StrUtil.isBlank(month)) {
             throw new GlobalException(ErrorCode.PARAM_REQUIRED, "薪资月份不能为空");
@@ -1260,6 +1625,22 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
             salaryBatchItemMapper.updateById(item);
         }
         refreshBatchSummary(batchId);
+    }
+
+    /**
+     * 回滚薪资批次状态。
+     *
+     * @param batchId 批次ID
+     * @param rollbackStatus 目标回滚状态
+     * 本方法使用的工具类: StrUtil(hutool)
+     */
+    private void rollbackBatchStatus(Long batchId, String rollbackStatus) {
+        if (StrUtil.isBlank(rollbackStatus)) {
+            return;
+        }
+        SalaryBatchEntity batch = getBatchRequired(batchId);
+        batch.setBatchStatus(rollbackStatus);
+        salaryBatchMapper.updateById(batch);
     }
 
     /**
@@ -1513,10 +1894,140 @@ public class SalaryCalculateServiceImpl implements SalaryCalculateService {
      * 删除薪资批次缓存。
      * @param batchId 薪资批次ID
      */
+
+    /**
+     * ????????????10??Redis????????????
+     *
+     * @param batchId  ??ID
+     * @param queryDTO ??????
+     * @return ????
+     * ??????????StringRedisTemplate(spring-data-redis),JSONUtil(hutool),CompletableFuture(JDK)
+     */
+    @Override
+    public PageResult<SalaryBatchItemVO> pageBatchItems(Long batchId, SalaryBatchItemQueryDTO queryDTO) {
+        int pageSize = Math.min(queryDTO.getPageSize() != null ? queryDTO.getPageSize() : 20, 100);
+        int pageNum = queryDTO.getPageNum() != null ? queryDTO.getPageNum() : 1;
+
+        // ?10????Redis??
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (pageNum <= 10 && redisTemplate != null) {
+            String cacheKey = SalaryCacheKeys.batchItemPage(batchId, pageNum);
+            String cached = redisTemplate.opsForValue().get(cacheKey);
+            if (cached != null) {
+                if ("__EMPTY__".equals(cached)) {
+                    // ?????????
+                    return PageResult.of(List.of(), 0, pageNum, pageSize);
+                }
+                return JSONUtil.toBean(cached, PageResult.class);
+            }
+        }
+
+        // ????????10????????DB
+        Long lastId = queryDTO.getLastId();
+        List<SalaryBatchItemEntity> entities = salaryBatchItemMapper.selectBatchItemsByCursor(
+                batchId, lastId, pageSize + 1);
+
+        boolean hasMore = entities.size() > pageSize;
+        if (hasMore) {
+            entities = entities.subList(0, pageSize);
+        }
+
+        // ???????
+        Map<Long, SalaryEmployeeSnapshotEntity> employeeMap = entities.isEmpty()
+                ? Map.of()
+                : listEmployeesByIds(entities.stream().map(SalaryBatchItemEntity::getEmployeeId).distinct().toList());
+
+        List<SalaryBatchItemVO> records = entities.stream()
+                .map(item -> toBatchItemVO(item, employeeMap.get(item.getEmployeeId())))
+                .toList();
+
+        Long nextLastId = records.isEmpty() ? null : records.get(records.size() - 1).getId();
+
+        PageResult<SalaryBatchItemVO> result = new PageResult<>();
+        result.setRecords(records);
+        result.setTotal(hasMore ? -1 : records.size());
+        result.setPageSize(pageSize);
+        result.setPages(hasMore ? -1 : 1);
+
+        // ??Redis?????10??
+        if (pageNum <= 10 && redisTemplate != null) {
+            String cacheKey = SalaryCacheKeys.batchItemPage(batchId, pageNum);
+            if (records.isEmpty()) {
+                // ?????1??????
+                redisTemplate.opsForValue().set(cacheKey, "__EMPTY__", 1, java.util.concurrent.TimeUnit.MINUTES);
+            } else {
+                redisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(result), 10, java.util.concurrent.TimeUnit.MINUTES);
+            }
+        }
+
+        return result;
+    }
+
+    /**
+     * ???????10????Redis??????????
+     *
+     * @param batchId ??ID
+     * ??????????StringRedisTemplate(spring-data-redis),JSONUtil(hutool),CompletableFuture(JDK)
+     */
+    private void cacheBatchItemPages(Long batchId) {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return;
+        }
+        CompletableFuture.runAsync(() -> {
+            int pageSize = 20;
+            Long cursorId = null;
+            for (int pageNum = 1; pageNum <= 10; pageNum++) {
+                String cacheKey = SalaryCacheKeys.batchItemPage(batchId, pageNum);
+                // ???????
+                if (Boolean.TRUE.equals(redisTemplate.hasKey(cacheKey))) {
+                    continue;
+                }
+                // ????????????????ID????
+                List<SalaryBatchItemEntity> entities = salaryBatchItemMapper.selectBatchItemsByCursor(
+                        batchId, cursorId, pageSize + 1);
+                boolean hasMore = entities.size() > pageSize;
+                if (hasMore) {
+                    entities = entities.subList(0, pageSize);
+                }
+                if (entities.isEmpty()) {
+                    // ???????????
+                    redisTemplate.opsForValue().set(cacheKey, "__EMPTY__", 1, java.util.concurrent.TimeUnit.MINUTES);
+                    break;
+                }
+                // ????????ID???????
+                cursorId = entities.get(entities.size() - 1).getId();
+                // ???????
+                Map<Long, SalaryEmployeeSnapshotEntity> employeeMap = listEmployeesByIds(entities.stream()
+                        .map(SalaryBatchItemEntity::getEmployeeId).distinct().toList());
+                List<SalaryBatchItemVO> records = entities.stream()
+                        .map(item -> toBatchItemVO(item, employeeMap.get(item.getEmployeeId())))
+                        .toList();
+                PageResult<SalaryBatchItemVO> pageResult = new PageResult<>();
+                pageResult.setRecords(records);
+                pageResult.setTotal(hasMore ? -1 : records.size());
+                pageResult.setPageSize(pageSize);
+                pageResult.setPages(hasMore ? -1 : 1);
+                redisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(pageResult),
+                        10, java.util.concurrent.TimeUnit.MINUTES);
+            }
+        }).exceptionally(ex -> {
+            log.error("???????????, batchId={}", batchId, ex);
+            return null;
+        });
+    }
+
     private void evictBatchCache(Long batchId) {
         StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
         if (redisTemplate != null) {
+            // ??????
             redisTemplate.delete(SalaryCacheKeys.batchPreview(batchId));
+            // ????????
+            String prefix = SalaryCacheKeys.batchItemPagesPrefix(batchId);
+            Set<String> keys = redisTemplate.keys(prefix + "*");
+            if (keys != null && !keys.isEmpty()) {
+                redisTemplate.delete(keys);
+            }
         }
     }
 }

@@ -2,10 +2,12 @@ package com.hrms.business.personnel.service.impl;
 
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
+import com.hrms.business.personnel.common.cache.PersonnelCacheKeys;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hrms.business.approval.enums.ApprovalTypeEnum;
 import com.hrms.business.approval.service.ApprovalEngine;
+import com.hrms.business.approval.service.ApprovalTaskService;
 import com.hrms.business.employee.dto.EmployeeCreateDTO;
 import com.hrms.business.employee.entity.EmployeeEntity;
 import com.hrms.business.employee.service.EmployeeService;
@@ -32,6 +34,10 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import java.util.concurrent.TimeUnit;
+
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
@@ -50,18 +56,24 @@ import static com.hrms.business.personnel.common.enums.ServiceErrorCodeEnum.*;
 @RequiredArgsConstructor
 public class EntryApplicationServiceImpl implements EntryApplicationService {
 
-
-
+    /**
+     * personnel 分页缓存 TTL（分钟）
+     */
+    private static final long PAGE_CACHE_TTL_MINUTES = 2L;
 
     private final EntryApplicationMapper entryApplicationMapper;
 
     private final ApprovalEngine approvalEngine;
+
+    private final ApprovalTaskService approvalTaskService;
 
     private final EmployeeService employeeService;
 
     private final DeptService deptService;
 
     private final PostService postService;
+
+    private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
 
     /**
      * 分页查询入职申请。
@@ -72,6 +84,11 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
     public PageResult<EntryApplicationPageVO> pageEntryApplications(EntryApplicationQueryDTO queryDTO) {
         int pageNum = normalizePageNum(queryDTO.getPageNum());
         int pageSize = normalizePageSize(queryDTO.getPageSize());
+        String cacheKey = PersonnelCacheKeys.entryPage(buildEntryPageCacheKey(queryDTO, pageNum, pageSize));
+        PageResult<EntryApplicationPageVO> cachedResult = getCachedEntryPage(cacheKey);
+        if (cachedResult != null) {
+            return cachedResult;
+        }
         PersonnelDisplayEnricher displayEnricher = new PersonnelDisplayEnricher(deptService, postService);
         Page<EntryApplicationEntity> page = entryApplicationMapper.selectPage(
                 Page.of(pageNum, pageSize),
@@ -81,12 +98,27 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
                 .map(EntryApplicationConvert::toPageVO)// 转换为页面VO
                 .map(displayEnricher::enrichEntryApplication)// 填充关联信息
                 .toList();
-        return PageResult.of(records, page.getTotal(), pageNum, pageSize);
+        PageResult<EntryApplicationPageVO> pageResult = PageResult.of(records, page.getTotal(), pageNum, pageSize);
+        cacheEntryPage(cacheKey, pageResult);
+        return pageResult;
     }
 
+    /**
+     * 统计入职申请。
+     * @param queryDTO 入职申请查询参数
+      * @return 入职申请统计信息
+     */
     @Override
     public EntryApplicationStatsVO statsEntryApplications(EntryApplicationQueryDTO queryDTO) {
-        return EntryApplicationStatsVO.builder()
+        StringRedisTemplate rt = redisTemplateProvider.getIfAvailable();
+        int queryHash = queryDTO.hashCode();
+        if (rt != null) {
+            String cached = rt.opsForValue().get(PersonnelCacheKeys.entryStats(queryHash));
+            if (StrUtil.isNotBlank(cached)) {
+                return JSONUtil.toBean(cached, EntryApplicationStatsVO.class);
+            }
+        }
+        EntryApplicationStatsVO stats = EntryApplicationStatsVO.builder()
                 .all(countByStatus(queryDTO, null))
                 .draft(countByStatus(queryDTO, ApplicationStatusEnum.DRAFT.getCode()))
                 .approving(countByStatus(queryDTO, ApplicationStatusEnum.APPROVING.getCode()))
@@ -94,6 +126,11 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
                 .rejected(countByStatus(queryDTO, ApplicationStatusEnum.REJECTED.getCode()))
                 .entered(countByStatus(queryDTO, ApplicationStatusEnum.ENTERED.getCode()))
                 .build();
+        if (rt != null) {
+            rt.opsForValue().set(PersonnelCacheKeys.entryStats(queryHash),
+                    JSONUtil.toJsonStr(stats), 1, TimeUnit.MINUTES);
+        }
+        return stats;
     }
 
     /**
@@ -104,7 +141,19 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
      */
     @Override
     public EntryApplicationPageVO getEntryApplication(Long id) {
-        return enrichEntryApplication(getRequiredEntryApplication(id));
+        StringRedisTemplate rt = redisTemplateProvider.getIfAvailable();
+        if (rt != null) {
+            String cached = rt.opsForValue().get(PersonnelCacheKeys.entryDetail(id));
+            if (StrUtil.isNotBlank(cached)) {
+                return JSONUtil.toBean(cached, EntryApplicationPageVO.class);
+            }
+        }
+        EntryApplicationPageVO vo = enrichEntryApplication(getRequiredEntryApplication(id));
+        if (rt != null) {
+            rt.opsForValue().set(PersonnelCacheKeys.entryDetail(id),
+                    JSONUtil.toJsonStr(vo), 5, TimeUnit.MINUTES);
+        }
+        return vo;
     }
 
     /**
@@ -119,6 +168,8 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
         EntryApplicationEntity entity = EntryApplicationConvert.toEntity(requestDTO);
         entity.setApprovalStatus(ApplicationStatusEnum.DRAFT.getCode());
         entryApplicationMapper.insert(entity);
+        evictEntryPageCache();
+        evictEntryStatsCache();
         // 转换为页面VO并填充关联信息
         return new PersonnelDisplayEnricher(deptService, postService)
                 .enrichEntryApplication(EntryApplicationConvert.toPageVO(entity));
@@ -134,11 +185,24 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
         EntryApplicationEntity entity = getRequiredEntryApplication(id);
         // 确保状态为草稿
         assertDraft(entity);
+        // 提交防重
+        StringRedisTemplate rt = redisTemplateProvider.getIfAvailable();
+        if (rt != null) {
+            Boolean locked = rt.opsForValue()
+                    .setIfAbsent(PersonnelCacheKeys.entrySubmitToken(id), "1", 30, TimeUnit.SECONDS);
+            if (!Boolean.TRUE.equals(locked)) {
+                throw new GlobalException(ErrorCode.CONFLICT, "入职申请正在提交中，请勿重复操作");
+            }
+        }
+
         // 确保手机号唯一
         checkPhoneAvailable(requestDTO.getPhone(), id);
         // 填充更新内容
         EntryApplicationConvert.fillEntity(entity, requestDTO);
         entryApplicationMapper.updateById(entity);
+        evictEntryDetailCache(id);
+        evictEntryPageCache();
+        evictEntryStatsCache();
         return enrichEntryApplication(entity);
     }
 
@@ -152,6 +216,16 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
     public EntryApplicationSubmitVO submitEntryApplication(Long id) {
         EntryApplicationEntity entity = getRequiredEntryApplication(id);
         assertDraft(entity);
+        // 提交防重
+        StringRedisTemplate rt = redisTemplateProvider.getIfAvailable();
+        if (rt != null) {
+            Boolean locked = rt.opsForValue()
+                    .setIfAbsent(PersonnelCacheKeys.entrySubmitToken(id), "1", 30, TimeUnit.SECONDS);
+            if (!Boolean.TRUE.equals(locked)) {
+                throw new GlobalException(ErrorCode.CONFLICT, "入职申请正在提交中，请勿重复操作");
+            }
+        }
+
 
         // 跨模块调用已完成：当前调用 ApprovalEngine#startApproval(...) 发起入职审批。
         Long approvalInstanceId = approvalEngine.startApproval(
@@ -165,6 +239,9 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
         entity.setApprovalInstanceId(approvalInstanceId);
         entity.setApprovalStatus(ApplicationStatusEnum.APPROVING.getCode());
         entryApplicationMapper.updateById(entity);
+        evictEntryDetailCache(id);
+        evictEntryPageCache();
+        evictEntryStatsCache();
 
         return EntryApplicationSubmitVO.builder()
                 .approvalInstanceId(approvalInstanceId)
@@ -191,46 +268,57 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public EntryApplicationConfirmVO confirmEntryApplication(Long id, EntryApplicationConfirmRequestDTO requestDTO) {
-        EntryApplicationEntity entity = getRequiredEntryApplication(id);
-        if (entity.getApprovalStatus() != null && entity.getApprovalStatus() == ApplicationStatusEnum.ENTERED.getCode()) {
-            return buildConfirmedEmployee(entity);
+        StringRedisTemplate rt = redisTemplateProvider.getIfAvailable();
+        Boolean lockOk = rt == null ? Boolean.TRUE :
+                rt.opsForValue().setIfAbsent(PersonnelCacheKeys.entryConfirmLock(id), "1", 10, TimeUnit.MINUTES);
+        if (!Boolean.TRUE.equals(lockOk)) {
+            throw new GlobalException(ErrorCode.CONFLICT, "入职申请正在确认中，请稍后重试");
         }
-        Object confirmLock = getEntryConfirmLock(id);
-        synchronized (confirmLock) {
-            EntryApplicationEntity lockedEntity = getRequiredEntryApplication(id);
-            if (lockedEntity.getApprovalStatus() != null
-                    && lockedEntity.getApprovalStatus() == ApplicationStatusEnum.ENTERED.getCode()) {
-                return buildConfirmedEmployee(lockedEntity);
+        try {
+            EntryApplicationEntity entity = getRequiredEntryApplication(id);
+            if (entity.getApprovalStatus() != null && entity.getApprovalStatus() == ApplicationStatusEnum.ENTERED.getCode()) {
+                return buildConfirmedEmployee(entity);
             }
-            assertApproved(lockedEntity);
+            assertApproved(entity);
             // 设置实际入职日期
-            lockedEntity.setActualHireDate(requestDTO.getActualHireDate());
+            entity.setActualHireDate(requestDTO.getActualHireDate());
 
             //  跨模块调用已完成：当前调用 EmployeeService#createEmployee(createDTO) 创建员工档案。
-            EmployeeEntity createdEmployee = createEmployeeFromEntryApplication(lockedEntity);
+            EmployeeEntity createdEmployee = createEmployeeFromEntryApplication(entity);
 
             Long employeeId = createdEmployee.getId();
             String employeeNo = createdEmployee.getEmployeeNo();
 
-            //  跨模块调用已完成：账号创建已由 EmployeeService#createEmployee(createDTO) 内部完成，personnel 不再重复调用 UserService#createUser(...)。
-            lockedEntity.setEmployeeId(employeeId);
-            lockedEntity.setEmployeeNo(employeeNo);
-            lockedEntity.setApprovalStatus(ApplicationStatusEnum.ENTERED.getCode());
-            entryApplicationMapper.updateById(lockedEntity);
+            //  跨模块调用已完成：账号创建已由 EmployeeService#createEmployee(createDTO) 内部完成。
+            entity.setEmployeeId(employeeId);
+            entity.setEmployeeNo(employeeNo);
+            entity.setApprovalStatus(ApplicationStatusEnum.ENTERED.getCode());
+            entryApplicationMapper.updateById(entity);
+            evictEntryDetailCache(id);
+            evictEntryPageCache();
+            evictEntryStatsCache();
 
             return buildConfirmVO(employeeId, employeeNo);
+        } finally {
+            if (rt != null) {
+                rt.delete(PersonnelCacheKeys.entryConfirmLock(id));
+            }
         }
     }
 
     /**
-     * 获取入职确认本地锁。
+     * 快速审批通过入职申请。
      *
      * @param id 入职申请ID
-     * @return 本地锁对象
      */
-    private Object getEntryConfirmLock(Long id) {
-        // 根据入职申请ID获取本地锁对象，如果不存在则创建一个新对象
-        return ENTRY_CONFIRM_LOCKS.computeIfAbsent(id, key -> new Object());
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void quickApproveEntryApplication(Long id) {
+        EntryApplicationEntity entity = getRequiredEntryApplication(id);
+        assertApproving(entity.getApprovalStatus(), "当前入职申请不是审批中状态，无法快速审批");
+        processQuickApprove(entity.getApprovalInstanceId(), "当前入职申请无有效审批实例，无法快速审批");
+        evictEntryPageCache();
+        evictEntryStatsCache();
     }
 
     /**
@@ -377,6 +465,35 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
     }
 
     /**
+     * 校验申请是否处于审批中。
+     *
+     * @param approvalStatus 审批状态
+     * @param errorMessage 错误提示
+     */
+    private void assertApproving(Integer approvalStatus, String errorMessage) {
+        if (approvalStatus == null || approvalStatus != ApplicationStatusEnum.APPROVING.getCode()) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, errorMessage);
+        }
+    }
+
+    /**
+     * 通过审批引擎执行快速审批通过。
+     *
+     * @param approvalInstanceId 审批实例ID
+     * @param missingInstanceMessage 审批实例缺失提示
+     */
+    private void processQuickApprove(Long approvalInstanceId, String missingInstanceMessage) {
+        if (approvalInstanceId == null) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, missingInstanceMessage);
+        }
+        Long pendingTaskId = approvalTaskService.getCurrentPendingTaskIdByInstanceId(approvalInstanceId);
+        if (pendingTaskId == null) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, "当前审批实例不存在待办审批任务，无法快速审批");
+        }
+        approvalEngine.processAction(pendingTaskId, "approve", "快速审批通过", null);
+    }
+
+    /**
      * 校验入职申请手机号是否可用。
      *
      * @param phone 手机号
@@ -472,4 +589,113 @@ public class EntryApplicationServiceImpl implements EntryApplicationService {
         return Math.min(pageSize, MAX_PAGE_SIZE);
     }
 
+    /**
+     * 清除入职申请详情缓存
+     *
+     * @param id 入职申请ID
+     */
+    private void evictEntryDetailCache(Long id) {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate != null) {
+            redisTemplate.delete(PersonnelCacheKeys.entryDetail(id));
+        }
+    }
+
+    /**
+     * 读取入职分页缓存。
+     *
+     * @param cacheKey 缓存 Key
+     * @return 分页结果
+     */
+    @SuppressWarnings("unchecked")
+    private PageResult<EntryApplicationPageVO> getCachedEntryPage(String cacheKey) {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return null;
+        }
+        String cached = redisTemplate.opsForValue().get(cacheKey);
+        if (StrUtil.isBlank(cached)) {
+            return null;
+        }
+        return JSONUtil.toBean(cached, PageResult.class);
+    }
+
+    /**
+     * 写入入职分页缓存。
+     *
+     * @param cacheKey 缓存 Key
+     * @param pageResult 分页结果
+     */
+    private void cacheEntryPage(String cacheKey, PageResult<EntryApplicationPageVO> pageResult) {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return;
+        }
+        redisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(pageResult), PAGE_CACHE_TTL_MINUTES, TimeUnit.MINUTES);
+    }
+
+    /**
+     * 清理入职分页缓存。
+     */
+    private void evictEntryPageCache() {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return;
+        }
+        Set<String> keys = redisTemplate.keys(PersonnelCacheKeys.entryPagePattern());
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        redisTemplate.delete(keys);
+    }
+
+    /**
+     * 清理入职统计缓存。
+     */
+    private void evictEntryStatsCache() {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return;
+        }
+        Set<String> keys = redisTemplate.keys(PersonnelCacheKeys.entryStatsPattern());
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        redisTemplate.delete(keys);
+    }
+
+    /**
+     * 构建稳定的入职分页缓存 Key。
+     *
+     * @param queryDTO 查询参数
+     * @param pageNum 页码
+     * @param pageSize 页大小
+     * @return 规范化缓存 Key
+     */
+    private String buildEntryPageCacheKey(EntryApplicationQueryDTO queryDTO, int pageNum, int pageSize) {
+        return StrUtil.join("|",
+                normalizeCacheValue(queryDTO.getKeyword()),
+                normalizeCacheValue(queryDTO.getApprovalStatus()),
+                normalizeCacheValue(queryDTO.getDepartmentId()),
+                normalizeCacheValue(queryDTO.getDateStart()),
+                normalizeCacheValue(queryDTO.getDateEnd()),
+                pageNum,
+                pageSize);
+    }
+
+    /**
+     * 规范化缓存维度，避免等价查询生成不同 Key。
+     *
+     * @param value 原始值
+     * @return 规范化后的值
+     */
+    private String normalizeCacheValue(Object value) {
+        if (value == null) {
+            return "null";
+        }
+        if (value instanceof String str) {
+            return StrUtil.isBlank(str) ? "blank" : str.trim();
+        }
+        return String.valueOf(value);
+    }
 }

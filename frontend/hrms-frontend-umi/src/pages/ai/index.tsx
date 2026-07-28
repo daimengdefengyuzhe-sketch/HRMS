@@ -33,7 +33,7 @@ import {
   SendOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { useRequest } from '@umijs/max';
+import { history } from '@umijs/max';
 import {
   Avatar,
   Button,
@@ -245,7 +245,7 @@ const SuggestionCards: React.FC<SuggestionCardsProps> = ({ suggestions }) => {
             size="small"
             hoverable
             onClick={() => {
-              window.location.href = s.path;
+              history.push(s.path);
             }}
             style={{
               borderRadius: 8,
@@ -341,6 +341,32 @@ const MessageBubble: React.FC<MessageBubbleProps> = ({
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 rehypePlugins={[rehypeRaw]}
+                components={{
+                  a: ({ href, children }) => {
+                    if (href?.startsWith('/')) {
+                      return (
+                        <a
+                          href={href}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            history.push(href);
+                          }}
+                        >
+                          {children}
+                        </a>
+                      );
+                    }
+                    return (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
+                }}
               >
                 {message.content}
               </ReactMarkdown>
@@ -466,6 +492,13 @@ const AiChatPage: React.FC = () => {
   const pendingHomePromptConsumedRef = useRef(false);
   /** 是否正在创建新会话（用于抑制自动选中第一条的逻辑） */
   const creatingNewConversationRef = useRef(false);
+  /**
+   * 流式内容 rAF 节流标记
+   * 防止 React 18 自动批处理合并连续的 setStreamingContent 调用，
+   * 确保每次 requestAnimationFrame 周期内只触发一次渲染，
+   * 实现 AI 回复文本逐帧更新而非一次性全部出现
+   */
+  const streamingUpdatePendingRef = useRef(false);
 
   // ---- 会话列表数据管理（手动管理，不用 useRequest 避免不可控） ----
 
@@ -530,36 +563,21 @@ const AiChatPage: React.FC = () => {
     [convData],
   );
 
-  /**
-   * 数据加载后自动选中第一条会话
-   *
-   * 仅在无当前会话时触发，创建新会话时通过 creatingNewConversationRef 抑制。
-   */
-  useEffect(() => {
-    if (creatingNewConversationRef.current) {
-      return;
-    }
-    if (conversations.length > 0 && !currentId) {
-      setCurrentId(conversations[0].id);
-    }
-  }, [conversations, currentId]);
-
   /** 加载消息记录 */
-  const { loading: msgLoading, run: loadMessages } = useRequest(
-    (id: number) => getMessages(id),
-    {
-      manual: true,
-      onSuccess: (data) => {
-        // useRequest 未正确推导 getMessages 的返回类型，此处使用类型断言
-        const detail = data as ConversationDetail;
-        setMessages(detail.messages || []);
-        setError(null);
-      },
-      onError: () => {
-        setError('加载消息失败');
-      },
-    },
-  );
+  const [msgLoading, setMsgLoading] = useState(false);
+  const loadMessages = useCallback(async (id: number) => {
+    setMsgLoading(true);
+    try {
+      const data = await getMessages(id);
+      const detail = data as ConversationDetail;
+      setMessages(detail.messages || []);
+      setError(null);
+    } catch {
+      setError('加载消息失败');
+    } finally {
+      setMsgLoading(false);
+    }
+  }, []);
 
   /**
    * currentId 变化时加载对应会话的消息
@@ -699,8 +717,12 @@ const AiChatPage: React.FC = () => {
             }
           },
           onContent: (text) => {
-            // 累加增量内容到 streamingRef 和 state
+            // 累加增量内容到 streamingRef
             streamingRef.current += text;
+            // 每次收到增量文本直接 setState
+            // 数据层（services/ai）已在每个 SSE event 间插入 await setTimeout(0)
+            // 将不同事件的 setState 拆分到不同的 macrotask 中，
+            // 避免 React 18 自动批处理合并连续的 setStreamingContent 调用。
             setStreamingContent(streamingRef.current);
           },
           onEnd: (reason, rawData) => {
@@ -799,7 +821,7 @@ const AiChatPage: React.FC = () => {
   // ---- 新建会话 ----
 
   const handleNewConversation = () => {
-    creatingNewConversationRef.current = false;
+    creatingNewConversationRef.current = true;
     setCurrentId(null);
     setMessages([]);
     setStreamingContent('');

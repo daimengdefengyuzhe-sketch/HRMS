@@ -3,10 +3,12 @@ package com.hrms.business.personnel.service.impl;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
+import com.hrms.business.personnel.common.cache.PersonnelCacheKeys;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hrms.business.approval.enums.ApprovalTypeEnum;
 import com.hrms.business.approval.service.ApprovalEngine;
+import com.hrms.business.approval.service.ApprovalTaskService;
 import com.hrms.business.employee.dto.EmployeeQueryDTO;
 import com.hrms.business.employee.entity.EmployeeEntity;
 import com.hrms.business.employee.service.EmployeeService;
@@ -33,10 +35,15 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import java.util.concurrent.TimeUnit;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -52,8 +59,10 @@ import static com.hrms.common.exception.ErrorCode.EMPLOYEE_NOT_FOUND;
 @RequiredArgsConstructor
 public class LeaveApplicationServiceImpl implements LeaveApplicationService {
 
-
-
+    /**
+     * personnel 分页缓存 TTL（分钟）
+     */
+    private static final long PAGE_CACHE_TTL_MINUTES = 2L;
 
     private final LeaveApplicationMapper leaveApplicationMapper;
 
@@ -61,9 +70,13 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
 
     private final ApprovalEngine approvalEngine;
 
+    private final ApprovalTaskService approvalTaskService;
+
     private final DeptService deptService;
 
     private final PostService postService;
+
+    private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
 
     /**
      * 离职申请分页查询
@@ -74,6 +87,11 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
     public PageResult<LeaveApplicationPageVO> pageLeaveApplications(LeaveApplicationQueryDTO queryDTO) {
         int pageNum = normalizePageNum(queryDTO.getPageNum());
         int pageSize = normalizePageSize(queryDTO.getPageSize());
+        String cacheKey = PersonnelCacheKeys.leavePage(buildLeavePageCacheKey(queryDTO, pageNum, pageSize));
+        PageResult<LeaveApplicationPageVO> cachedResult = getCachedLeavePage(cacheKey);
+        if (cachedResult != null) {
+            return cachedResult;
+        }
         // 构建人员显示 enricher
         PersonnelDisplayEnricher displayEnricher = new PersonnelDisplayEnricher(deptService, postService);
         Page<LeaveApplicationEntity> page = leaveApplicationMapper.selectPage(
@@ -93,7 +111,9 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
                                 ? null
                                 : employeeSnapshotMap.get(entity.getEmployeeId()).getDeptId()))
                 .toList();
-        return PageResult.of(records, page.getTotal(), pageNum, pageSize);
+        PageResult<LeaveApplicationPageVO> pageResult = PageResult.of(records, page.getTotal(), pageNum, pageSize);
+        cacheLeavePage(cacheKey, pageResult);
+        return pageResult;
     }
 
     /**
@@ -106,6 +126,15 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
     public LeaveApplicationCreateVO createLeaveApplication(LeaveApplicationCreateRequestDTO requestDTO) {
         // 获取员工快照
         EmployeeSnapshotEntity employeeSnapshot = getRequiredEmployeeSnapshot(requestDTO.getEmployeeId());
+        // 提交防重
+        StringRedisTemplate rt = redisTemplateProvider.getIfAvailable();
+        if (rt != null) {
+            Boolean locked = rt.opsForValue()
+                    .setIfAbsent(PersonnelCacheKeys.leaveSubmitToken(requestDTO.getEmployeeId()), "1", 30, TimeUnit.SECONDS);
+            if (!Boolean.TRUE.equals(locked)) {
+                throw new GlobalException(LEAVE_APPLICATION_DUPLICATE, "该申请正在提交中，请勿重复操作");
+            }
+        }
         // 获取工作交接人快照
         getRequiredEmployeeSnapshot(requestDTO.getHandoverEmployeeId());
         // 确保员工没有进行中的离职申请
@@ -134,10 +163,25 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
         );
         entity.setApprovalInstanceId(approvalInstanceId);
         leaveApplicationMapper.updateById(entity);
+        evictLeavePageCache();
 
         return LeaveApplicationCreateVO.builder()
                 .id(entity.getId())
                 .build();
+    }
+
+    /**
+     * 快速审批通过离职申请。
+     *
+     * @param id 离职申请ID
+     */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void quickApproveLeaveApplication(Long id) {
+        LeaveApplicationEntity entity = getRequiredLeaveApplication(id);
+        assertApproving(entity.getApprovalStatus(), "当前离职申请不是审批中状态，无法快速审批");
+        processQuickApprove(entity.getApprovalInstanceId(), "当前离职申请无有效审批实例，无法快速审批");
+        evictLeavePageCache();
     }
 
     /**
@@ -206,6 +250,49 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
         if (count != null && count > 0) {
             throw new GlobalException(LEAVE_APPLICATION_DUPLICATE);
         }
+    }
+
+    /**
+     * 查询必定存在的离职申请。
+     *
+     * @param id 离职申请ID
+     * @return 离职申请实体
+     */
+    private LeaveApplicationEntity getRequiredLeaveApplication(Long id) {
+        LeaveApplicationEntity entity = leaveApplicationMapper.selectById(id);
+        if (entity == null) {
+            throw new GlobalException(EMPLOYEE_NOT_FOUND, "离职申请不存在");
+        }
+        return entity;
+    }
+
+    /**
+     * 校验申请是否处于审批中。
+     *
+     * @param approvalStatus 审批状态
+     * @param errorMessage 错误提示
+     */
+    private void assertApproving(Integer approvalStatus, String errorMessage) {
+        if (approvalStatus == null || approvalStatus != ApplicationStatusEnum.APPROVING.getCode()) {
+            throw new GlobalException(com.hrms.common.exception.ErrorCode.BUSINESS_ERROR, errorMessage);
+        }
+    }
+
+    /**
+     * 通过审批引擎执行快速审批通过。
+     *
+     * @param approvalInstanceId 审批实例ID
+     * @param missingInstanceMessage 审批实例缺失提示
+     */
+    private void processQuickApprove(Long approvalInstanceId, String missingInstanceMessage) {
+        if (approvalInstanceId == null) {
+            throw new GlobalException(com.hrms.common.exception.ErrorCode.BUSINESS_ERROR, missingInstanceMessage);
+        }
+        Long pendingTaskId = approvalTaskService.getCurrentPendingTaskIdByInstanceId(approvalInstanceId);
+        if (pendingTaskId == null) {
+            throw new GlobalException(com.hrms.common.exception.ErrorCode.BUSINESS_ERROR, "当前审批实例不存在待办审批任务，无法快速审批");
+        }
+        approvalEngine.processAction(pendingTaskId, "approve", "快速审批通过", null);
     }
 
     /**
@@ -323,6 +410,88 @@ public class LeaveApplicationServiceImpl implements LeaveApplicationService {
             return DEFAULT_PAGE_SIZE;
         }
         return Math.min(pageSize, MAX_PAGE_SIZE);
+    }
+
+    /**
+     * 读取离职分页缓存。
+     *
+     * @param cacheKey 缓存 Key
+     * @return 分页结果
+     */
+    @SuppressWarnings("unchecked")
+    private PageResult<LeaveApplicationPageVO> getCachedLeavePage(String cacheKey) {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return null;
+        }
+        String cached = redisTemplate.opsForValue().get(cacheKey);
+        if (StrUtil.isBlank(cached)) {
+            return null;
+        }
+        return JSONUtil.toBean(cached, PageResult.class);
+    }
+
+    /**
+     * 写入离职分页缓存。
+     *
+     * @param cacheKey 缓存 Key
+     * @param pageResult 分页结果
+     */
+    private void cacheLeavePage(String cacheKey, PageResult<LeaveApplicationPageVO> pageResult) {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return;
+        }
+        redisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(pageResult), PAGE_CACHE_TTL_MINUTES, TimeUnit.MINUTES);
+    }
+
+    /**
+     * 清理离职分页缓存。
+     */
+    private void evictLeavePageCache() {
+        StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+        if (redisTemplate == null) {
+            return;
+        }
+        Set<String> keys = redisTemplate.keys(PersonnelCacheKeys.leavePagePattern());
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        redisTemplate.delete(keys);
+    }
+
+    /**
+     * 构建稳定的离职分页缓存 Key。
+     *
+     * @param queryDTO 查询参数
+     * @param pageNum 页码
+     * @param pageSize 页大小
+     * @return 规范化缓存 Key
+     */
+    private String buildLeavePageCacheKey(LeaveApplicationQueryDTO queryDTO, int pageNum, int pageSize) {
+        return StrUtil.join("|",
+                normalizeCacheValue(queryDTO.getKeyword()),
+                normalizeCacheValue(queryDTO.getDepartmentId()),
+                normalizeCacheValue(queryDTO.getLeaveType()),
+                normalizeCacheValue(queryDTO.getApprovalStatus()),
+                pageNum,
+                pageSize);
+    }
+
+    /**
+     * 规范化缓存维度，避免等价查询生成不同 Key。
+     *
+     * @param value 原始值
+     * @return 规范化后的值
+     */
+    private String normalizeCacheValue(Object value) {
+        if (value == null) {
+            return "null";
+        }
+        if (value instanceof String str) {
+            return StrUtil.isBlank(str) ? "blank" : str.trim();
+        }
+        return String.valueOf(value);
     }
 
 }

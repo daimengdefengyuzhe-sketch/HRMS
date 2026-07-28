@@ -2,6 +2,7 @@ package com.hrms.business.mycenter.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hrms.business.mycenter.dto.AttendanceCalendarVO;
+import com.hrms.business.mycenter.dto.AttendanceGroupConfigDTO;
 import com.hrms.business.mycenter.dto.AttendanceStatisticsVO;
 import com.hrms.business.mycenter.entity.AttendanceOvertimeEntity;
 import com.hrms.business.mycenter.dto.MakeupRecordVO;
@@ -27,6 +28,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -121,6 +123,10 @@ public class AttendanceServiceImpl implements AttendanceService {
             if (isWeekend) {
                 day.setStatus("HOLIDAY");
                 day.setStatusDesc("休息日");
+            } else if (date.isAfter(LocalDate.now())) {
+                // 未来日期不显示考勤/请假/缺卡状态
+                day.setStatus("NONE");
+                day.setStatusDesc("");
             } else if (matchedLeave != null) {
                 // 请假优先：即使当天有打卡记录也显示为请假
                 day.setStatus("LEAVE");
@@ -145,9 +151,9 @@ public class AttendanceServiceImpl implements AttendanceService {
                 day.setStatus(determineStatus(record));
                 day.setStatusDesc(getStatusDesc(day.getStatus()));
             } else {
-                // 工作日无记录 → 缺卡
+                // 工作日无记录 → 未打卡记录
                 day.setStatus("MISSED");
-                day.setStatusDesc("缺卡");
+                day.setStatusDesc(getStatusDesc("MISSED"));
             }
 
             days.add(day);
@@ -207,7 +213,6 @@ public class AttendanceServiceImpl implements AttendanceService {
                 record.setEmployeeId(employeeId);
                 record.setRecordDate(today);
                 record.setClockInTime(LocalDateTime.now());
-                record.setClockInStatus("NORMAL");
                 record.setCorrectionStatus("NONE");
                 // 查询员工所属考勤组
                 Long groupId = attendanceRecordMapper.selectDefaultAttendanceGroupId();
@@ -215,6 +220,8 @@ public class AttendanceServiceImpl implements AttendanceService {
                     throw new GlobalException(ErrorCode.BUSINESS_ERROR, "未配置考勤组，请联系管理员");
                 }
                 record.setGroupId(groupId);
+                // 根据考勤组时间判定打卡状态
+                record.setClockInStatus(determineClockInStatus(groupId, record.getClockInTime().toLocalTime()));
                 attendanceRecordMapper.insert(record);
             } else {
                 throw new GlobalException(ErrorCode.BUSINESS_ERROR, "请先进行上班打卡");
@@ -225,17 +232,57 @@ public class AttendanceServiceImpl implements AttendanceService {
                     throw new GlobalException(ErrorCode.BUSINESS_ERROR, "今日已打卡");
                 }
                 record.setClockInTime(LocalDateTime.now());
-                record.setClockInStatus("NORMAL");
+                record.setClockInStatus(determineClockInStatus(record.getGroupId(), record.getClockInTime().toLocalTime()));
                 attendanceRecordMapper.updateById(record);
             } else {
                 if (record.getClockOutTime() != null) {
                     throw new GlobalException(ErrorCode.BUSINESS_ERROR, "今日已打下班卡");
                 }
                 record.setClockOutTime(LocalDateTime.now());
-                record.setClockOutStatus("NORMAL");
+                record.setClockOutStatus(determineClockOutStatus(record.getGroupId(), record.getClockOutTime().toLocalTime()));
                 attendanceRecordMapper.updateById(record);
             }
         }
+    }
+
+    /**
+     * 根据考勤组配置判定上班打卡状态
+     * <p>
+     * 如果实际打卡时间超过(上班时间 + 迟到阈值)，判定为 LATE，否则为 NORMAL。
+     * </p>
+     *
+     * @param groupId   考勤组ID
+     * @param clockTime 实际打卡时间
+     * @return NORMAL 或 LATE
+     */
+    private String determineClockInStatus(Long groupId, LocalTime clockTime) {
+        AttendanceGroupConfigDTO config = attendanceRecordMapper.selectGroupTimeConfig(groupId);
+        if (config == null || config.getWorkStartTime() == null) {
+            return "NORMAL";
+        }
+        int threshold = config.getLateThresholdMinutes() != null ? config.getLateThresholdMinutes() : 15;
+        LocalTime lateLine = config.getWorkStartTime().plusMinutes(threshold);
+        return clockTime.isAfter(lateLine) ? "LATE" : "NORMAL";
+    }
+
+    /**
+     * 根据考勤组配置判定下班打卡状态
+     * <p>
+     * 如果实际打卡时间早于(下班时间 - 早退阈值)，判定为 EARLY_LEAVE，否则为 NORMAL。
+     * </p>
+     *
+     * @param groupId   考勤组ID
+     * @param clockTime 实际打卡时间
+     * @return NORMAL 或 EARLY_LEAVE
+     */
+    private String determineClockOutStatus(Long groupId, LocalTime clockTime) {
+        AttendanceGroupConfigDTO config = attendanceRecordMapper.selectGroupTimeConfig(groupId);
+        if (config == null || config.getWorkEndTime() == null) {
+            return "NORMAL";
+        }
+        int threshold = config.getEarlyLeaveThresholdMinutes() != null ? config.getEarlyLeaveThresholdMinutes() : 15;
+        LocalTime earlyLine = config.getWorkEndTime().minusMinutes(threshold);
+        return clockTime.isBefore(earlyLine) ? "EARLY_LEAVE" : "NORMAL";
     }
 
     /**
@@ -263,21 +310,53 @@ public class AttendanceServiceImpl implements AttendanceService {
             throw new GlobalException(ErrorCode.CONFLICT, "该日期已有同类型补卡申请");
         }
 
+        // 校验考勤状态：禁止对已有完整记录或已请假的日期补卡
+        LocalDate correctionDate = request.getCorrectionDate();
+
+        // 1. 查询当天是否有请假记录（审批中或已通过）
+        List<LeaveRequestEntity> leaves = leaveRequestMapper.selectList(
+                new LambdaQueryWrapper<LeaveRequestEntity>()
+                        .eq(LeaveRequestEntity::getEmployeeId, employeeId)
+                        .in(LeaveRequestEntity::getApprovalStatus, 1, 2)
+                        .le(LeaveRequestEntity::getStartTime, correctionDate.atTime(23, 59, 59))
+                        .ge(LeaveRequestEntity::getEndTime, correctionDate.atStartOfDay())
+        );
+        if (!leaves.isEmpty()) {
+            throw new GlobalException(ErrorCode.BUSINESS_ERROR, "该日已请假，请勿重复打卡");
+        }
+
+        // 2. 查询当天考勤记录
+        MyAttendanceRecordEntity record = attendanceRecordMapper.selectOne(
+                new LambdaQueryWrapper<MyAttendanceRecordEntity>()
+                        .eq(MyAttendanceRecordEntity::getEmployeeId, employeeId)
+                        .eq(MyAttendanceRecordEntity::getRecordDate, correctionDate)
+        );
+        if (record != null) {
+            String status = determineStatus(record);
+            // 已有完整打卡记录（正常/迟到/早退）
+            if ("NORMAL".equals(status) || "LATE".equals(status) || "EARLY_LEAVE".equals(status)) {
+                throw new GlobalException(ErrorCode.BUSINESS_ERROR, "该日已有完整的打卡记录，请勿重复打卡");
+            }
+            // 检查具体打卡时间
+            if ("CLOCK_IN".equals(request.getCorrectionType()) && record.getClockInTime() != null) {
+                throw new GlobalException(ErrorCode.BUSINESS_ERROR, "该日已有上班打卡记录，请勿重复补上班卡");
+            }
+            if ("CLOCK_OUT".equals(request.getCorrectionType()) && record.getClockOutTime() != null) {
+                throw new GlobalException(ErrorCode.BUSINESS_ERROR, "该日已有下班打卡记录，请勿重复补下班卡");
+            }
+        }
+
         AttendanceCorrectionEntity entity = new AttendanceCorrectionEntity();
         entity.setEmployeeId(employeeId);
         entity.setCorrectionDate(request.getCorrectionDate());
+        entity.setCorrectionTime(request.getCorrectionTime());
         entity.setCorrectionType(request.getCorrectionType());
         entity.setCorrectionReason(request.getCorrectionReason());
         entity.setApprovalStatus(1); // 审批中
 
-        // 查询当天考勤记录，设置关联的 record_id
-        MyAttendanceRecordEntity attendanceRecord = attendanceRecordMapper.selectOne(
-                new LambdaQueryWrapper<MyAttendanceRecordEntity>()
-                        .eq(MyAttendanceRecordEntity::getEmployeeId, employeeId)
-                        .eq(MyAttendanceRecordEntity::getRecordDate, request.getCorrectionDate())
-        );
-        if (attendanceRecord != null) {
-            entity.setRecordId(attendanceRecord.getId());
+        // 设置关联的考勤记录ID（复用上面已查到的 record）
+        if (record != null) {
+            entity.setRecordId(record.getId());
         }
         correctionMapper.insert(entity);
 
@@ -293,8 +372,11 @@ public class AttendanceServiceImpl implements AttendanceService {
             correctionMapper.updateById(entity);
 
             log.info("补卡提交并发起审批成功: correctionId={}, instanceId={}", entity.getId(), instanceId);
-        } catch (Exception e) {
+        } catch (GlobalException e) {
             log.error("补卡发起审批失败: correctionId={}, error={}", entity.getId(), e.getMessage(), e);
+            if (ErrorCode.NO_SUPERIOR_APPROVER.getCode() == e.getErrorCode().getCode()) {
+                throw new GlobalException(ErrorCode.NO_SUPERIOR_APPROVER, "提交失败：没有上级审批人");
+            }
             throw new GlobalException(ErrorCode.BUSINESS_ERROR, "发起审批失败：" + e.getMessage());
         }
     }
@@ -306,6 +388,7 @@ public class AttendanceServiceImpl implements AttendanceService {
         StringBuilder json = new StringBuilder();
         json.append("{");
         json.append("\"correctionDate\":\"").append(request.getCorrectionDate()).append("\",");
+        json.append("\"correctionTime\":\"").append(request.getCorrectionTime()).append("\",");
         json.append("\"correctionType\":\"").append(escapeJson(request.getCorrectionType())).append("\",");
         json.append("\"correctionReason\":\"").append(escapeJson(request.getCorrectionReason())).append("\"");
         json.append("}");
@@ -342,6 +425,7 @@ public class AttendanceServiceImpl implements AttendanceService {
             MakeupRecordVO vo = new MakeupRecordVO();
             vo.setId(e.getId());
             vo.setCorrectionDate(e.getCorrectionDate());
+            vo.setCorrectionTime(e.getCorrectionTime());
             vo.setCorrectionType(e.getCorrectionType());
             vo.setCorrectionReason(e.getCorrectionReason());
             vo.setApprovalStatus(e.getApprovalStatus());
@@ -389,8 +473,11 @@ public class AttendanceServiceImpl implements AttendanceService {
             overtimeMapper.updateById(entity);
 
             log.info("加班提交并发起审批成功: overtimeId={}, instanceId={}", entity.getId(), instanceId);
-        } catch (Exception e) {
+        } catch (GlobalException e) {
             log.error("加班发起审批失败: overtimeId={}, error={}", entity.getId(), e.getMessage(), e);
+            if (ErrorCode.NO_SUPERIOR_APPROVER.getCode() == e.getErrorCode().getCode()) {
+                throw new GlobalException(ErrorCode.NO_SUPERIOR_APPROVER, "提交失败：没有上级审批人");
+            }
             throw new GlobalException(ErrorCode.BUSINESS_ERROR, "发起审批失败：" + e.getMessage());
         }
     }
@@ -502,7 +589,13 @@ public class AttendanceServiceImpl implements AttendanceService {
 
     /**
      * 根据上下班状态判定最终考勤状态
-     * 优先级：ABSENCE(请假) > MISSING(缺卡) > LATE(迟到) > EARLY_LEAVE(早退) > NORMAL(正常)
+     * <p>
+     * 优先级：ABSENCE(请假) > 双无记录(旷工) > MISSING(无完整打卡) > LATE(迟到) > EARLY_LEAVE(早退) > NORMAL(正常)
+     * </p>
+     * <p>
+     * 注意：状态字段可能被补卡审批设为 NORMAL 但实际无打卡时间，
+     * 此时仍视为该时段未打卡。
+     * </p>
      */
     private String determineStatus(MyAttendanceRecordEntity record) {
         String inStatus = record.getClockInStatus();
@@ -518,20 +611,22 @@ public class AttendanceServiceImpl implements AttendanceService {
             return "ABSENT";
         }
 
-        // 双方至少一方为 MISSING（指该时段应打卡但未打卡）
-        boolean inMissing = isBlank(inStatus) || "MISSING".equals(inStatus);
-        boolean outMissing = isBlank(outStatus) || "MISSING".equals(outStatus);
-        if (inMissing && outMissing) {
+        // 结合实际打卡时间判定"是否有效打卡"（状态 NORMAL 但无时间 → 视为未打卡）
+        boolean inEffective = isClockEffective(record.getClockInTime(), inStatus);
+        boolean outEffective = isClockEffective(record.getClockOutTime(), outStatus);
+
+        // 双方均未有效打卡 → 缺卡
+        if (!inEffective && !outEffective) {
             return "MISSED";
         }
 
         // 迟到 + 正常下班 → 迟到
-        if ("LATE".equals(inStatus) && "NORMAL".equals(outStatus)) {
+        if ("LATE".equals(inStatus) && outEffective && "NORMAL".equals(outStatus)) {
             return "LATE";
         }
 
         // 正常上班 + 早退 → 早退
-        if ("NORMAL".equals(inStatus) && "EARLY_LEAVE".equals(outStatus)) {
+        if (inEffective && "NORMAL".equals(inStatus) && "EARLY_LEAVE".equals(outStatus)) {
             return "EARLY_LEAVE";
         }
 
@@ -541,12 +636,12 @@ public class AttendanceServiceImpl implements AttendanceService {
         }
 
         // 上班已打卡但下班未打卡
-        if (isBlank(outStatus) || "MISSING".equals(outStatus)) {
+        if (!outEffective) {
             return "MISSED";
         }
 
         // 下班已打卡但上班未打卡
-        if (isBlank(inStatus) || "MISSING".equals(inStatus)) {
+        if (!inEffective) {
             return "MISSED";
         }
 
@@ -560,13 +655,32 @@ public class AttendanceServiceImpl implements AttendanceService {
         return str == null || str.trim().isEmpty();
     }
 
+    /**
+     * 判断某时段的打卡是否"有效"
+     * <p>
+     * 状态非空、非 MISSING、且有实际打卡时间才算有效。
+     * 补卡审批通过后可能状态为 NORMAL 但无实际时间，此时视为无效（未打卡）。
+     * </p>
+     *
+     * @param clockTime 实际打卡时间（可为 null）
+     * @param status    打卡状态（可为 null）
+     * @return true-有效打卡；false-未打卡
+     */
+    private boolean isClockEffective(LocalDateTime clockTime, String status) {
+        if (isBlank(status) || "MISSING".equals(status)) {
+            return false;
+        }
+        // 状态有值（NORMAL/LATE/EARLY_LEAVE）但无实际打卡时间 → 无效（例如补卡只改了状态没改时间）
+        return clockTime != null;
+    }
+
     private String getStatusDesc(String status) {
         return switch (status) {
             case "NORMAL" -> "正常";
             case "LATE" -> "迟到";
             case "EARLY_LEAVE" -> "早退";
             case "ABSENT" -> "旷工";
-            case "MISSED" -> "缺卡";
+            case "MISSED" -> "无完整打卡记录";
             case "LEAVE" -> "请假";
             case "HOLIDAY" -> "休息日";
             default -> "未知";

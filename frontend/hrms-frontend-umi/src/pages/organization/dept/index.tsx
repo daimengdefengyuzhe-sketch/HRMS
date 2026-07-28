@@ -29,6 +29,7 @@ import {
   TeamOutlined,
   ApartmentOutlined,
   UserOutlined,
+  MergeCellsOutlined,
 } from '@ant-design/icons';
 import {
   getDeptTree,
@@ -36,11 +37,32 @@ import {
   createDept,
   updateDept,
   deleteDept,
+  mergeDept,
 } from '@/services/organization';
 import { hasEmployeesInDept } from '@/services/employee';
+import dayjs from 'dayjs';
 import type { DeptTreeNode, DeptDetail } from '@/services/organization';
 
 const { TextArea } = Input;
+
+/**
+ * 格式化时间（处理数组格式和字符串格式）
+ */
+const formatDateTime = (value?: string | number[] | null): string => {
+  if (!value) return '-';
+
+  // 处理数组格式 [year, month, day, hour, minute, second]
+  if (Array.isArray(value)) {
+    const [year, month, day, hour = 0, minute = 0, second = 0] = value;
+    if (!year || !month || !day) return '-';
+    const date = dayjs(new Date(year, month - 1, day, hour, minute, second));
+    return date.isValid() ? date.format('YYYY-MM-DD HH:mm:ss') : '-';
+  }
+
+  // 处理字符串格式
+  const date = dayjs(value);
+  return date.isValid() ? date.format('YYYY-MM-DD HH:mm:ss') : '-';
+};
 
 const DeptPage: React.FC = () => {
   const [treeData, setTreeData] = useState<DeptTreeNode[]>([]);
@@ -53,6 +75,9 @@ const DeptPage: React.FC = () => {
   const [selectedDeptName, setSelectedDeptName] = useState<string>('');
   const [form] = Form.useForm();
   const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
+  const [mergeModalVisible, setMergeModalVisible] = useState(false);
+  const [mergeTargetDeptId, setMergeTargetDeptId] = useState<number | null>(null);
+  const [mergeLoading, setMergeLoading] = useState(false);
 
   // 加载部门树
   const fetchDeptTree = async () => {
@@ -116,7 +141,7 @@ const DeptPage: React.FC = () => {
       setModalTitle('编辑部门');
       form.setFieldsValue({
         deptName: detail.deptName,
-        leaderUserId: detail.leaderUserId,
+        leaderEmployeeId: detail.leaderEmployeeId,
         sortNo: detail.sortNo,
         remark: detail.remark,
       });
@@ -170,6 +195,67 @@ const DeptPage: React.FC = () => {
     } catch (error: any) {
       message.error(error.message || '删除失败');
     }
+  };
+
+  // 打开合并部门弹窗
+  const handleOpenMerge = () => {
+    setMergeTargetDeptId(null);
+    setMergeModalVisible(true);
+  };
+
+  // 确认合并部门
+  const handleMerge = async () => {
+    if (!mergeTargetDeptId) {
+      message.warning('请选择目标部门');
+      return;
+    }
+    if (mergeTargetDeptId === selectedDeptId) {
+      message.warning('不能合并到自身');
+      return;
+    }
+
+    setMergeLoading(true);
+    try {
+      await mergeDept(selectedDeptId!, { targetDeptId: mergeTargetDeptId });
+      message.success('部门合并成功');
+      setMergeModalVisible(false);
+      // 清空选中状态，刷新部门树
+      setSelectedDeptId(null);
+      setSelectedDeptName('');
+      setCurrentDept(null);
+      fetchDeptTree();
+    } catch (error: any) {
+      message.error(error.message || '合并失败');
+    } finally {
+      setMergeLoading(false);
+    }
+  };
+
+  // 过滤掉源部门及其子部门，用于合并目标选择
+  const filterDeptTreeForMerge = (nodes: DeptTreeNode[], excludeId: number): DeptTreeNode[] => {
+    return nodes
+      .filter(node => node.id !== excludeId)
+      .map(node => ({
+        ...node,
+        children: node.children ? filterDeptTreeForMerge(node.children, excludeId) : undefined,
+      }));
+  };
+
+  // 将树数据转换为 Tree 组件需要的格式（用于合并目标选择）
+  const convertMergeTreeData = (nodes: DeptTreeNode[]): any[] => {
+    return nodes.map((node) => ({
+      key: node.id,
+      title: (
+        <span>
+          <ApartmentOutlined style={{ marginRight: 8, color: '#1890ff' }} />
+          {node.deptName}
+          <span style={{ marginLeft: 8, color: '#999', fontSize: 12 }}>
+            ({node.employeeCount || 0}人)
+          </span>
+        </span>
+      ),
+      children: node.children ? convertMergeTreeData(node.children) : undefined,
+    }));
   };
 
   // 渲染树节点标题
@@ -292,6 +378,12 @@ const DeptPage: React.FC = () => {
                   >
                     新增子部门
                   </Button>
+                  <Button
+                    icon={<MergeCellsOutlined />}
+                    onClick={handleOpenMerge}
+                  >
+                    合并部门
+                  </Button>
                   <Popconfirm
                     title="确认删除"
                     description={`确定要删除部门 "${selectedDeptName}" 吗？`}
@@ -324,7 +416,9 @@ const DeptPage: React.FC = () => {
                   {currentDept.parentName || '根部门'}
                 </Descriptions.Item>
                 <Descriptions.Item label="部门负责人">
-                  {currentDept.leaderName || (
+                  {currentDept.leaderEmployeeId ? (
+                    <Tag color="blue">{currentDept.leaderEmployeeId}</Tag>
+                  ) : (
                     <span style={{ color: '#999' }}>未设置</span>
                   )}
                 </Descriptions.Item>
@@ -345,7 +439,7 @@ const DeptPage: React.FC = () => {
                   </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label="创建时间">
-                  {currentDept.createTime || '-'}
+                  {formatDateTime(currentDept.createTime)}
                 </Descriptions.Item>
                 <Descriptions.Item label="备注" span={2}>
                   {currentDept.remark || <span style={{ color: '#999' }}>无</span>}
@@ -407,10 +501,10 @@ const DeptPage: React.FC = () => {
             <Input placeholder="请输入部门名称" />
           </Form.Item>
           <Form.Item
-            name="leaderUserId"
-            label="部门负责人"
+            name="leaderEmployeeId"
+            label="部门负责人ID"
           >
-            <InputNumber style={{ width: '100%' }} placeholder="请输入负责人用户ID" />
+            <InputNumber style={{ width: '100%' }} placeholder="请输入负责人员工ID" />
           </Form.Item>
           <Form.Item
             name="sortNo"
@@ -426,6 +520,46 @@ const DeptPage: React.FC = () => {
             <TextArea rows={3} placeholder="请输入备注" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 合并部门弹窗 */}
+      <Modal
+        title="合并部门"
+        open={mergeModalVisible}
+        onOk={handleMerge}
+        onCancel={() => setMergeModalVisible(false)}
+        confirmLoading={mergeLoading}
+        width={600}
+        destroyOnClose
+      >
+        <div style={{ marginBottom: 16 }}>
+          <p style={{ marginBottom: 8 }}>
+            将 <strong>{selectedDeptName}</strong> 合并到目标部门：
+          </p>
+          <p style={{ color: '#999', fontSize: 12 }}>
+            合并后，该部门的所有员工将迁移到目标部门，原部门将被删除。
+          </p>
+        </div>
+        <div style={{ border: '1px solid #d9d9d9', borderRadius: 4, padding: 12, maxHeight: 400, overflow: 'auto' }}>
+          <Tree
+            treeData={convertMergeTreeData(filterDeptTreeForMerge(treeData, selectedDeptId!))}
+            expandedKeys={expandedKeys}
+            onExpand={(keys) => setExpandedKeys(keys)}
+            selectedKeys={mergeTargetDeptId ? [mergeTargetDeptId] : []}
+            onSelect={(selectedKeys) => {
+              if (selectedKeys.length > 0) {
+                setMergeTargetDeptId(selectedKeys[0] as number);
+              }
+            }}
+            showLine={{ showLeafIcon: false }}
+            style={{ fontSize: 14 }}
+          />
+        </div>
+        {mergeTargetDeptId && (
+          <div style={{ marginTop: 12, padding: 12, background: '#f5f5f5', borderRadius: 4 }}>
+            <span>目标部门 ID: <strong>{mergeTargetDeptId}</strong></span>
+          </div>
+        )}
       </Modal>
     </PageContainer>
   );

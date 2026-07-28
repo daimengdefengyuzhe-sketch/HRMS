@@ -48,7 +48,6 @@ export interface DeptDetail {
   deptLevel: number;
   leaderUserId: number | null;
   leaderEmployeeId: number | null;
-  leaderName: string;
   employeeCount: number;
   sortNo: number;
   status: number;
@@ -63,7 +62,7 @@ export interface DeptCreateRequest {
   deptName: string;
   deptCode: string;
   parentId?: number;
-  leaderUserId?: number;
+  leaderEmployeeId?: number;
   sortNo?: number;
   remark?: string;
 }
@@ -73,7 +72,7 @@ export interface DeptCreateRequest {
  */
 export interface DeptUpdateRequest {
   deptName: string;
-  leaderUserId?: number;
+  leaderEmployeeId?: number;
   sortNo?: number;
   remark?: string;
 }
@@ -239,6 +238,21 @@ export async function updateDept(id: number, data: DeptUpdateRequest): Promise<v
  */
 export async function deleteDept(id: number): Promise<void> {
   return request.delete<void>(`/api/v1/depts/${id}`);
+}
+
+/**
+ * 合并部门请求
+ */
+export interface DeptMergeRequest {
+  targetDeptId: number;
+}
+
+/**
+ * 合并部门
+ * 将源部门的员工迁移到目标部门后删除源部门
+ */
+export async function mergeDept(id: number, data: DeptMergeRequest): Promise<void> {
+  return request.post<void>(`/api/v1/depts/${id}/merge`, data);
 }
 
 // ============ 职位接口 ============

@@ -12,7 +12,6 @@ import com.hrms.business.ai.mapper.ConversationMapper;
 import com.hrms.business.ai.mapper.AiMessageMapper;
 import com.hrms.business.ai.service.AiChatService;
 import com.hrms.common.exception.GlobalException;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
 import okhttp3.sse.EventSource;
@@ -23,8 +22,11 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+
+import org.springframework.beans.factory.annotation.Qualifier;
 
 /**
  * AI 对话服务实现
@@ -40,13 +42,23 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AiChatServiceImpl implements AiChatService {
 
     private final AiConfig aiConfig;
     private final ConversationMapper conversationMapper;
     private final AiMessageMapper messageMapper;
     private final ObjectMapper objectMapper;
+    private final Executor aiChatExecutor;
+
+    public AiChatServiceImpl(AiConfig aiConfig, ConversationMapper conversationMapper,
+                             AiMessageMapper messageMapper, ObjectMapper objectMapper,
+                             @Qualifier("aiChatExecutor") Executor aiChatExecutor) {
+        this.aiConfig = aiConfig;
+        this.conversationMapper = conversationMapper;
+        this.messageMapper = messageMapper;
+        this.objectMapper = objectMapper;
+        this.aiChatExecutor = aiChatExecutor;
+    }
 
     @Override
     public SseEmitter chatStream(Long userId, ChatRequestDTO request) {
@@ -73,24 +85,31 @@ public class AiChatServiceImpl implements AiChatService {
         emitter.onCompletion(() -> log.debug("SSE 连接完成, conversationId={}", cId));
         emitter.onTimeout(() -> {
             log.warn("SSE 连接超时, conversationId={}", cId);
-            emitter.complete();
+            // 注意：不要在此处调用 emitter.complete()，Spring 在超时后
+            // 会自动完成 emitter，重复调用会抛出 IllegalStateException
         });
         emitter.onError(t -> log.error("SSE 连接异常, conversationId={}", cId, t));
 
-        // ========== 4. 发送 start 事件 ==========
-        try {
-            String startData = objectMapper.writeValueAsString(
-                    Map.of("type", "start", "conversationId", conversationId));
-            emitter.send(SseEmitter.event().name("message").data(startData));
-        } catch (IOException e) {
-            log.error("发送 start 事件失败", e);
-            return emitter;
-        }
-
-        // ========== 5. 异步调用百炼 API ==========
+        // ========== 4. 异步调用百炼 API ==========
+        // 使用专用线程池处理 AI 对话流，避免 ForkJoinPool.commonPool() 的守护线程问题
+        //
+        // 注意：start 事件的发送也在异步任务中执行，确保：
+        // 1. emitter 先返回给 Spring MVC，Spring 正确设置 Content-Type: text/event-stream
+        // 2. Spring 进入异步模式（request.startAsync()）
+        // 3. 异步任务再发送数据，避免在同步模式下提前提交 response
         Long finalConversationId = conversationId;
         CompletableFuture.runAsync(() -> {
+            String fullResponse = null;
+            List<Map<String, String>> suggestions = List.of();
+            String aiTitle = null;
+
             try {
+                // 发送 start 事件（确保在异步线程中执行，此时 Spring MVC 已完成异步模式初始化）
+                // 同步线程中 emitter.send() 会提前提交 response，导致后续异步写入失败。
+                String startData = objectMapper.writeValueAsString(
+                        Map.of("type", "start", "conversationId", finalConversationId));
+                emitter.send(SseEmitter.event().name("message").data(startData));
+
                 // 查询历史消息
                 List<MessageEntity> history = messageMapper.selectList(
                         com.baomidou.mybatisplus.core.toolkit.Wrappers.<MessageEntity>lambdaQuery()
@@ -99,34 +118,18 @@ public class AiChatServiceImpl implements AiChatService {
 
                 // 调用百炼应用 App Completion API（应用自动处理知识库检索 + LLM 生成）
                 // 如果是新会话，会自动在回复末尾添加 ---TITLE--- 标记输出标题
-                String fullResponse = callDashScopeApp(emitter, history, request.getContent(), isNewConversation);
+                fullResponse = callDashScopeApp(emitter, history, request.getContent(), isNewConversation);
                 log.info("[AI_RESPONSE] 完整响应长度={}, 最后200字符=[{}]",
                         fullResponse != null ? fullResponse.length() : 0,
                         fullResponse != null && fullResponse.length() > 200 ? fullResponse.substring(fullResponse.length() - 200) : fullResponse);
 
                 // 解析路由建议（从 AI 回复中提取）
-                List<Map<String, String>> suggestions = parseSuggestions(fullResponse);
+                suggestions = parseSuggestions(fullResponse);
 
                 // 如果是新会话，解析 AI 生成的标题
-                String aiTitle = null;
                 if (isNewConversation) {
                     aiTitle = parseTitle(fullResponse);
                     log.info("[AI_TITLE] 解析标题: {}", aiTitle);
-                }
-
-                // 保存 AI 回复到数据库（会自动去除 ---TITLE--- 标记）
-                saveAiResponse(finalConversationId, fullResponse, suggestions);
-
-                // 更新会话标题
-                if (aiTitle != null && !aiTitle.isBlank()) {
-                    ConversationEntity entity = conversationMapper.selectById(finalConversationId);
-                    if (entity != null) {
-                        entity.setTitle(aiTitle);
-                        conversationMapper.updateById(entity);
-                        log.info("[AI_TITLE] 更新会话标题: {} → {}",
-                                firstUserMessage.length() > 20 ? firstUserMessage.substring(0, 20) + "..." : firstUserMessage,
-                                aiTitle);
-                    }
                 }
 
                 // 再发送 end 事件（含路由建议）
@@ -150,11 +153,31 @@ public class AiChatServiceImpl implements AiChatService {
                     log.warn("发送 error 事件失败", ex);
                 }
                 try {
-                    emitter.completeWithError(e);
+                    emitter.complete();
                 } catch (Exception ignored) {
                 }
+            } finally {
+                // 无论正常完成还是异常，都保存已收到的 AI 回复到数据库
+                if (fullResponse != null && !fullResponse.isBlank()) {
+                    saveAiResponse(finalConversationId, fullResponse, suggestions);
+
+                    // 更新会话标题（异常路径下也尝试解析）
+                    if (aiTitle == null && isNewConversation) {
+                        aiTitle = parseTitle(fullResponse);
+                    }
+                    if (aiTitle != null && !aiTitle.isBlank()) {
+                        ConversationEntity entity = conversationMapper.selectById(finalConversationId);
+                        if (entity != null) {
+                            entity.setTitle(aiTitle);
+                            conversationMapper.updateById(entity);
+                            log.info("[AI_TITLE] 更新会话标题: {} → {}",
+                                    firstUserMessage.length() > 20 ? firstUserMessage.substring(0, 20) + "..." : firstUserMessage,
+                                    aiTitle);
+                        }
+                    }
+                }
             }
-        });
+        }, aiChatExecutor);
 
         return emitter;
     }
@@ -199,6 +222,18 @@ public class AiChatServiceImpl implements AiChatService {
         if (isNewConversation) {
             promptContent = userContent + "\n\n（在回答结束时，用 ---TITLE--- 标记输出一个不超过10个字的对话标题，概括用户意图。直接输出标题文字，不要引号）";
         }
+        // 路由建议指令：指导 AI 在适当时输出功能页面快捷链接
+        promptContent += "\n\n如果你认为需要推荐 HRMS 相关功能页面的快捷链接，请在回答最后用 ---SUGGESTIONS--- 标记输出 JSON 数组。" +
+                "格式：[{\"label\":\"页面名称\",\"path\":\"/路由路径\"}]。" +
+                "可用的路由路径有：/employee/list（员工列表）、/attendance/punch（员工打卡）、/attendance/record（考勤记录）、" +
+                "/attendance/leaveManage（请假管理）、/attendance/summary（考勤统计）、" +
+                "/process/entry（入职申请）、/process/regular（转正申请）、/process/transfer（调岗申请）、/process/leave（离职申请）、" +
+                "/salary/account（薪资账套）、/salary/payslip（工资条）、/salary/batch（薪资核算）、" +
+                "/approval/workspace（审批工作台）、/approval/delegation（委托审批）、" +
+                "/organization/dept（部门管理）、/organization/post（职位管理）、" +
+                "/system/user（用户管理）、/system/role（角色管理）、" +
+                "/profile/index（个人首页）、/profile/attendance（我的考勤）、/profile/salary（我的薪资）。" +
+                "只推荐与用户问题相关的页面，最多推荐3个。不要推荐无关页面。";
         promptBuilder.append("用户：").append(promptContent);
 
         // ===== 构建 App API 请求体 =====
@@ -227,17 +262,19 @@ public class AiChatServiceImpl implements AiChatService {
                 .header("X-DashScope-SSE", "enable")
                 .build();
 
+        // ===== 流式推送：直接从 OkHttp 回调转发到 SseEmitter =====
+        // CountDownLatch 替代 BlockingQueue + polling，避免因流快速结束导致内容未读取的竞态条件
         StringBuilder fullContent = new StringBuilder();
-        boolean[] markerReached = {false};
-        Object lock = new Object();
+        CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<String> apiError = new AtomicReference<>(null);
+        AtomicBoolean markerReached = new AtomicBoolean(false);
+        String[] markers = {"---SUGGESTIONS---", "---TITLE---", "--TITLE---"};
 
-        // ===== SSE 流式接收 =====
         EventSource.Factory factory = EventSources.createFactory(httpClient);
         factory.newEventSource(request, new EventSourceListener() {
+
             @Override
             public void onEvent(EventSource eventSource, String id, String type, String data) {
-                // App API 的事件类型为 "result"
                 if (!"result".equals(type)) return;
 
                 try {
@@ -249,82 +286,43 @@ public class AiChatServiceImpl implements AiChatService {
                     String text = (String) output.get("text");
                     if (text == null || text.isEmpty()) return;
 
-                    fullContent.append(text);
-                    log.debug("[SSE_CHUNK] text=[{}]", text);
-
-                    // 已经到达标记位置，不再推送
-                    if (markerReached[0]) {
-                        log.debug("[SSE_MARKER] 已到达标记，跳过推送 text=[{}]", text);
+                    if (markerReached.get()) {
+                        synchronized (fullContent) { fullContent.append(text); }
                         return;
                     }
 
-                    // 检测当前完整内容中是否包含 SUGGESTIONS 或 TITLE 标记
-                    String currentFull = fullContent.toString();
-                    String foundMarker = null;
-                    String[] markers = {"---SUGGESTIONS---", "---TITLE---", "--TITLE---"};
-                    for (String m : markers) {
-                        if (currentFull.indexOf(m) >= 0) {
-                            foundMarker = m;
-                            break;
+                    String textToForward;
+                    synchronized (fullContent) {
+                        String combined = fullContent.toString() + text;
+                        int earliestMarker = combined.length();
+                        for (String m : markers) {
+                            int idx = combined.indexOf(m);
+                            if (idx >= 0 && idx < earliestMarker) { earliestMarker = idx; }
                         }
-                    }
-                    if (foundMarker != null) {
-                        markerReached[0] = true;
-                        log.debug("[SSE_MARKER] 找到标记 [{}] 在位置 {}, fullContent=[{}]",
-                                foundMarker, currentFull.indexOf(foundMarker),
-                                currentFull.length() > 200 ? currentFull.substring(currentFull.length() - 200) : currentFull);
-                        // 只推送标记前的内容
-                        int markerIdx = currentFull.indexOf(foundMarker);
-                        int prevLen = fullContent.length() - text.length();
-                        if (markerIdx > prevLen) {
-                            String safePart = text.substring(0, markerIdx - prevLen);
-                            if (!safePart.isEmpty()) {
-                                log.debug("[SSE_MARKER] 推送标记前内容 [{}]", safePart);
-                                try {
-                                    emitter.send(SseEmitter.event().name("message")
-                                            .data(objectMapper.writeValueAsString(
-                                                    Map.of("type", "content", "text", safePart))));
-                                } catch (IOException e) {
-                                    eventSource.cancel();
-                                }
-                            }
+                        if (earliestMarker < combined.length()) {
+                            // 当 earliestMarker >= fullContent.length() 时，marker 在新 text 中，
+                            // 只转发新 text 中 marker 之前的部分。
+                            // 当 earliestMarker < fullContent.length() 时，marker 前缀已累积在
+                            // fullContent 中（拆分 chunk 场景），不转发任何文本。
+                            textToForward = earliestMarker >= fullContent.length()
+                                    ? combined.substring(fullContent.length(), earliestMarker)
+                                    : null;
+                            fullContent.append(text);
+                            markerReached.set(true);
                         } else {
-                            log.debug("[SSE_MARKER] 标记在当前 chunk 之前就已存在");
-                        }
-                        return;
-                    }
-
-                    // 检查标记被跨 chunk 分割的情况：
-                    // 计算所有 mark 中与当前内容的尾部匹配的最大重叠长度，全部截掉
-                    String pushText = text;
-                    int maxOverlapLen = 0;
-                    for (String m : markers) {
-                        int limit = Math.min(m.length(), currentFull.length());
-                        for (int i = 1; i <= limit; i++) {
-                            String suffix = currentFull.substring(currentFull.length() - i);
-                            if (m.startsWith(suffix)) {
-                                maxOverlapLen = Math.max(maxOverlapLen, i);
-                            }
+                            textToForward = text;
+                            fullContent.append(text);
                         }
                     }
-                    if (maxOverlapLen > 0) {
-                        pushText = text.substring(0, Math.max(0, text.length() - maxOverlapLen));
-                        log.debug("[SSE_CROSS] 尾部与标记重叠 {} 字符, text=[{}], pushText=[{}], currentFull尾=[{}]",
-                                maxOverlapLen, text, pushText,
-                                currentFull.substring(Math.max(0, currentFull.length() - 20)));
-                    }
-
-                    // 转发到前端 SSE
-                    if (!pushText.isEmpty()) {
+                    if (textToForward != null && !textToForward.isEmpty()) {
                         try {
                             emitter.send(SseEmitter.event().name("message")
-                                    .data(objectMapper.writeValueAsString(
-                                            Map.of("type", "content", "text", pushText))));
+                                    .data(objectMapper.writeValueAsString(Map.of("type", "content", "text", textToForward))));
                         } catch (IOException e) {
+                            log.warn("SseEmitter 发送失败", e);
                             eventSource.cancel();
                         }
                     }
-
                 } catch (JsonProcessingException e) {
                     log.warn("解析 App API SSE 数据失败: {}", data, e);
                 }
@@ -337,72 +335,50 @@ public class AiChatServiceImpl implements AiChatService {
                         String respBody = response.body() != null ? response.body().string() : "null";
                         log.error("App API SSE 连接失败: HTTP {}, body={}", response.code(), respBody);
                         apiError.set("HTTP " + response.code() + ": " + respBody);
-                    } catch (IOException ignored) {
-                        apiError.set(t.getMessage());
-                    }
-                } else {
-                    apiError.set(t.getMessage());
-                }
-                log.error("App API SSE 连接失败, 异常详情: ", t);
-                synchronized (lock) {
-                    lock.notifyAll();
-                }
+                    } catch (IOException ignored) { apiError.set(t.getMessage()); }
+                } else { apiError.set(t.getMessage()); }
+                log.error("App API SSE 连接失败", t);
+                latch.countDown();
             }
 
             @Override
-            public void onClosed(EventSource eventSource) {
-                synchronized (lock) {
-                    lock.notifyAll();
-                }
-            }
+            public void onClosed(EventSource eventSource) { latch.countDown(); }
         });
 
-        // 等待流式完成或失败
         try {
-            synchronized (lock) {
-                lock.wait(aiConfig.getTimeout());
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+            boolean completed = latch.await(aiConfig.getTimeout(), TimeUnit.MILLISECONDS);
+            if (!completed) { log.warn("App API 流式响应超时 ({}ms)", aiConfig.getTimeout()); }
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
 
-        // 如果 API 调用失败，抛出异常让上层 catch 块向前端发送错误事件
         String errMsg = apiError.get();
-        if (errMsg != null) {
-            throw new IOException("百炼应用 API 调用失败: " + errMsg);
-        }
+        if (errMsg != null) { throw new IOException("百炼应用 API 调用失败: " + errMsg); }
 
         return fullContent.toString();
     }
-
-    /**
-     * 回退：直接调用 DashScope LLM（OpenAI 兼容模式，无知识库）
-     * 当未配置百炼应用 appId 时使用。
-     */
     private String callDirectLLM(SseEmitter emitter, List<MessageEntity> history,
                                   String userContent, boolean isNewConversation) throws IOException {
         String apiKey = aiConfig.getApiKey();
-        if (apiKey == null || apiKey.isBlank()) {
-            throw new GlobalException(AiErrorCode.AI_SERVICE_ERROR);
-        }
+        if (apiKey == null || apiKey.isBlank()) { throw new GlobalException(AiErrorCode.AI_SERVICE_ERROR); }
 
         // 构建消息列表
-        String sysPrompt = "你是 HRMS（人力资源管理系统）的智能助手。请用中文简洁、专业地回答用户问题。";
-        if (isNewConversation) {
-            sysPrompt += "\n\n在回答结束时，用 ---TITLE--- 标记输出一个不超过10个字的对话标题，概括用户意图。直接输出标题文字，不要引号。";
-        }
+        String routeSuggestionPrompt = "如果你认为需要推荐 HRMS 相关功能页面的快捷链接，请在回答最后用 ---SUGGESTIONS--- 标记输出 JSON 数组。" +
+                "格式：[{\"label\":\"页面名称\",\"path\":\"/路由路径\"}]。" +
+                "可用的路由路径有：/employee/list（员工列表）、/attendance/punch（员工打卡）、/attendance/record（考勤记录）、" +
+                "/attendance/leaveManage（请假管理）、/attendance/summary（考勤统计）、/process/entry（入职申请）、/process/regular（转正申请）、" +
+                "/process/transfer（调岗申请）、/process/leave（离职申请）、/salary/account（薪资账套）、/salary/payslip（工资条）、/salary/batch（薪资核算）、" +
+                "/approval/workspace（审批工作台）、/approval/delegation（委托审批）、/organization/dept（部门管理）、/organization/post（职位管理）、" +
+                "/system/user（用户管理）、/system/role（角色管理）、/profile/index（个人首页）、/profile/attendance（我的考勤）、/profile/salary（我的薪资）。" +
+                "只推荐与用户问题相关的页面，最多推荐3个。不要推荐无关页面。";
+        String sysPrompt = "你是 HRMS（人力资源管理系统）的智能助手。请用中文简洁、专业地回答用户问题。\n\n" + routeSuggestionPrompt;
+        if (isNewConversation) { sysPrompt += "\n\n在回答结束时，用 ---TITLE--- 标记输出一个不超过10个字的对话标题，概括用户意图。直接输出标题文字，不要引号。"; }
         List<Map<String, String>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", sysPrompt));
-
-        // 历史消息（最近 20 条 ≈ 10 轮）
         int startIdx = Math.max(0, history.size() - 20);
         for (int i = startIdx; i < history.size(); i++) {
-            MessageEntity msg = history.get(i);
-            messages.add(Map.of("role", msg.getRole(), "content", msg.getContent()));
+            messages.add(Map.of("role", history.get(i).getRole(), "content", history.get(i).getContent()));
         }
         messages.add(Map.of("role", "user", "content", userContent));
 
-        // 构建请求 JSON（OpenAI 兼容格式）
         Map<String, Object> requestBody = new HashMap<>();
         requestBody.put("model", aiConfig.getModel());
         requestBody.put("messages", messages);
@@ -412,17 +388,16 @@ public class AiChatServiceImpl implements AiChatService {
 
         OkHttpClient httpClient = new OkHttpClient.Builder()
                 .callTimeout(java.time.Duration.ofMillis(aiConfig.getTimeout()))
-                .readTimeout(java.time.Duration.ofMillis(aiConfig.getTimeout()))
-                .build();
-
+                .readTimeout(java.time.Duration.ofMillis(aiConfig.getTimeout())).build();
         Request request = new Request.Builder()
                 .url(aiConfig.getBaseUrl() + "/compatible-mode/v1/chat/completions")
                 .post(RequestBody.create(jsonBody, okhttp3.MediaType.parse("application/json")))
-                .header("Authorization", "Bearer " + apiKey)
-                .build();
+                .header("Authorization", "Bearer " + apiKey).build();
 
         StringBuilder fullContent = new StringBuilder();
-        Object lock = new Object();
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean markerReached = new AtomicBoolean(false);
+        String[] markers = {"---SUGGESTIONS---", "---TITLE---", "--TITLE---"};
 
         EventSource.Factory factory = EventSources.createFactory(httpClient);
         factory.newEventSource(request, new EventSourceListener() {
@@ -434,69 +409,59 @@ public class AiChatServiceImpl implements AiChatService {
                     Map<String, Object> chunk = objectMapper.readValue(data, Map.class);
                     List<Map<String, Object>> choices = (List<Map<String, Object>>) chunk.get("choices");
                     if (choices == null || choices.isEmpty()) return;
-
                     Map<String, Object> choice = choices.get(0);
                     Map<String, Object> delta = (Map<String, Object>) choice.get("delta");
                     if (delta == null) return;
-
                     String chunkText = (String) delta.get("content");
                     if (chunkText == null || chunkText.isEmpty()) return;
 
-                    fullContent.append(chunkText);
-
-                    try {
-                        emitter.send(SseEmitter.event().name("message")
-                                .data(objectMapper.writeValueAsString(
-                                        Map.of("type", "content", "text", chunkText))));
-                    } catch (IOException e) {
-                        eventSource.cancel();
+                    if (markerReached.get()) { synchronized (fullContent) { fullContent.append(chunkText); } return; }
+                    String textToForward;
+                    synchronized (fullContent) {
+                        String combined = fullContent.toString() + chunkText;
+                        int earliestMarker = combined.length();
+                        for (String m : markers) {
+                            int idx = combined.indexOf(m);
+                            if (idx >= 0 && idx < earliestMarker) { earliestMarker = idx; }
+                        }
+                        if (earliestMarker < combined.length()) {
+                            // 当 earliestMarker >= fullContent.length() 时，marker 在新 chunkText 中，
+                            // 只转发新 text 中 marker 之前的部分。
+                            // 当 earliestMarker < fullContent.length() 时，marker 前缀已累积在
+                            // fullContent 中（拆分 chunk 场景），不转发任何文本。
+                            textToForward = earliestMarker >= fullContent.length()
+                                    ? combined.substring(fullContent.length(), earliestMarker)
+                                    : null;
+                            fullContent.append(chunkText);
+                            markerReached.set(true);
+                        } else { textToForward = chunkText; fullContent.append(chunkText); }
                     }
-                } catch (JsonProcessingException e) {
-                    log.warn("解析 LLM SSE 数据失败: {}", data, e);
-                }
+                    if (textToForward != null && !textToForward.isEmpty()) {
+                        try { emitter.send(SseEmitter.event().name("message").data(objectMapper.writeValueAsString(Map.of("type", "content", "text", textToForward)))); }
+                        catch (IOException e) { eventSource.cancel(); }
+                    }
+                } catch (JsonProcessingException e) { log.warn("解析 LLM SSE 数据失败: {}", data, e); }
             }
-
             @Override
             public void onFailure(EventSource eventSource, Throwable t, Response response) {
                 if (response != null) {
-                    try {
-                        String respBody = response.body() != null ? response.body().string() : "null";
+                    try { String respBody = response.body() != null ? response.body().string() : "null";
                         log.error("LLM SSE 连接失败: HTTP {}, body={}", response.code(), respBody);
-                    } catch (IOException ignored) {
-                    }
+                    } catch (IOException ignored) {}
                 }
-                log.error("LLM SSE 连接失败, 异常详情: ", t);
-                synchronized (lock) { lock.notifyAll(); }
+                log.error("LLM SSE 连接失败", t);
+                latch.countDown();
             }
-
             @Override
-            public void onClosed(EventSource eventSource) {
-                synchronized (lock) { lock.notifyAll(); }
-            }
+            public void onClosed(EventSource eventSource) { latch.countDown(); }
         });
-
         try {
-            synchronized (lock) {
-                lock.wait(aiConfig.getTimeout());
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        if (fullContent.length() == 0) {
-            log.warn("LLM 返回空内容，可能是 API 调用失败");
-        }
-
+            boolean completed = latch.await(aiConfig.getTimeout(), TimeUnit.MILLISECONDS);
+            if (!completed) { log.warn("LLM 流式响应超时 ({}ms)，已收到 {} 字符", aiConfig.getTimeout(), fullContent.length()); }
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        if (fullContent.length() == 0) { log.warn("LLM 返回空内容"); }
         return fullContent.toString();
     }
-
-    // ==================== 路由建议解析 ====================
-
-    /**
-     * 从 AI 完整回复中解析路由建议
-     * <p>
-     * AI 被要求以 ---SUGGESTIONS--- 标记输出路由建议 JSON。
-     */
     private List<Map<String, String>> parseSuggestions(String fullResponse) {
         if (fullResponse == null || !fullResponse.contains("---SUGGESTIONS---")) {
             return List.of();
@@ -511,8 +476,24 @@ public class AiChatServiceImpl implements AiChatService {
         }
 
         try {
+            // 从标记后提取完整 JSON 数组（支持多行格式）
             String jsonPart = fullResponse.substring(jsonStart).trim();
-            int jsonEnd = jsonPart.indexOf('\n');
+
+            // 查找匹配的 JSON 数组结束位置（处理多行 JSON）
+            int bracketDepth = 0;
+            int jsonEnd = -1;
+            for (int i = 0; i < jsonPart.length(); i++) {
+                char c = jsonPart.charAt(i);
+                if (c == '[') {
+                    bracketDepth++;
+                } else if (c == ']') {
+                    bracketDepth--;
+                    if (bracketDepth == 0) {
+                        jsonEnd = i + 1;
+                        break;
+                    }
+                }
+            }
             if (jsonEnd > 0) {
                 jsonPart = jsonPart.substring(0, jsonEnd);
             }

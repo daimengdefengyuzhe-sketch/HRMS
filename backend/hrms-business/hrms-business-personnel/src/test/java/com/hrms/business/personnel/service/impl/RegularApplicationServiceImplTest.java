@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hrms.business.approval.service.ApprovalEngine;
+import com.hrms.business.approval.service.ApprovalTaskService;
 import com.hrms.business.employee.entity.EmployeeEntity;
 import com.hrms.business.employee.service.EmployeeService;
 import com.hrms.business.personnel.common.enums.ApplicationStatusEnum;
@@ -23,6 +24,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -51,12 +54,20 @@ class RegularApplicationServiceImplTest {
     private ApprovalEngine approvalEngine;
 
     @Mock
+    private ApprovalTaskService approvalTaskService;
+
+    @Mock
     private DeptService deptService;
 
     @Mock
     private PostService postService;
 
+    @Mock
+    private ObjectProvider<StringRedisTemplate> redisTemplateProvider;
+
     private RegularApplicationServiceImpl regularApplicationService;
+
+
 
     @BeforeEach
     void setUp() {
@@ -67,8 +78,10 @@ class RegularApplicationServiceImplTest {
                 employeeSnapshotMapper,
                 employeeService,
                 approvalEngine,
+                approvalTaskService,
                 deptService,
-                postService
+                postService,
+                redisTemplateProvider
         );
     }
 
